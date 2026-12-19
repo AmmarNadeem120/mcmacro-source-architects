@@ -1,0 +1,325 @@
+buildscript {
+    repositories {
+        mavenLocal()
+        maven { url = 'https://maven.minecraftforge.net' }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+    dependencies {
+        classpath 'net.minecraftforge.gradle:ForgeGradle:6+'
+        classpath "gradle.plugin.org.jetbrains.gradle.plugin.idea-ext:gradle-idea-ext:1.1.3"
+    }
+}
+
+import net.minecraftforge.gradle.common.util.Utils
+import net.minecraftforge.gradle.common.util.VersionJson
+import org.jetbrains.gradle.ext.*
+
+apply plugin: 'eclipse'
+apply plugin: 'net.minecraftforge.gradle.patcher'
+apply plugin: "org.jetbrains.gradle.plugin.idea-ext"
+
+println(' Java: ' + System.getProperty('java.version') +
+        ' JVM: ' + System.getProperty('java.vm.version') + '(' + System.getProperty('java.vendor') + ')' +
+        ' Arch: ' + System.getProperty('os.arch'))
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+configurations {
+    shade
+    compile.extendsFrom shade
+}
+
+group = 'me.yourname'
+version = '1.0.0'
+
+ext {
+    minecraft_version = '1.21.4'
+    mcp_version = '20241203.143248'
+    mappings_channel = 'official'
+    mappings_version = '1.21.4'
+    spi_version = '7.0.0'
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'net.minecraftforge:forgespi:' + spi_version
+//    Use the shade to add the lib to the jar
+//    or use compile if you want to load the lib from the version.json
+//    from a maven repo
+//    shade 'package-here'
+//    compile 'package-here'
+}
+
+project(':mcp') {
+    apply plugin: 'net.minecraftforge.gradle.mcp'
+    mcp {
+        config = minecraft_version + '-' + mcp_version
+        pipeline = 'joined'
+    }
+}
+
+evaluationDependsOn(':mcp')
+
+patcher {
+    parent = project(':mcp')
+    patchedSrc = file('src/main/java')
+    mappings channel: mappings_channel, version: mappings_version
+    mcVersion = minecraft_version
+}
+
+jar {
+    configurations.shade.each { dep ->
+        from(project.zipTree(dep)) {
+            exclude 'META-INF', 'META-INF/**'
+        }
+    }
+}
+
+var assetsFolder = file('run/assets')
+
+tasks.register('runclient', JavaExec) {
+    group = "MCP"
+    description = "Runs the client"
+    classpath sourceSets.main.runtimeClasspath
+    if (System.getProperty("os.name").toLowerCase().contains("mac")) {
+        jvmArgs '-XstartOnFirstThread'
+    }
+
+    var runFolder = file('run')
+    var versionJson = Utils.loadJson(downloadAssets.getMeta().get().getAsFile(), VersionJson.class)
+
+    workingDir runFolder
+    args '--gameDir', '.'
+    args '--version', minecraft_version
+    args '--assetsDir', runFolder.relativePath(assetsFolder)
+    args '--assetIndex', versionJson.assetIndex.id
+    args '--accessToken', '0'
+    main 'net.minecraft.client.main.Main'
+}
+
+
+tasks.register('setup') {
+    group = "MCP"
+    description = "Setups the dev workspace"
+    dependsOn ':extractMapped'
+    mkdir assetsFolder
+    copy {
+        from downloadAssets.output.path
+        into assetsFolder
+    }
+}
+
+tasks.register('copyAssets') {
+    group = "MCP"
+    description = "Download and place the assets into the run folder"
+    dependsOn ':downloadAssets'
+    mkdir 'run/assets'
+    copy {
+        from downloadAssets.output.path
+        into assetsFolder
+    }
+}
+
+tasks.register('runserver', JavaExec) {
+    mkdir 'runserver'
+    group = "MCP"
+    description = "Runs the server"
+    standardInput = System.in
+    classpath sourceSets.main.runtimeClasspath
+    main 'net.minecraft.server.Main'
+    workingDir 'runserver'
+}
+
+tasks.register('exportMCMacroVanillaExamples', JavaExec) {
+    mkdir '../MCMacro/worlds/vanilla_export'
+    group = "MCMacro"
+    description = "Exports MCMacro replay moments from actual vanilla-generated Minecraft worlds"
+    classpath sourceSets.main.runtimeClasspath
+    main 'mcmacro.MCMacroVanillaExporter'
+    workingDir projectDir
+    args '--seed', project.findProperty('mcmacroSeed') ?: '1'
+    args '--out', project.findProperty('mcmacroOut') ?: '../MCMacro/schems/vanilla_examples'
+    args '--run-dir', project.findProperty('mcmacroRunDir') ?: '../MCMacro/worlds/vanilla_export'
+    if (project.findProperty('mcmacroOnly') != null) {
+        args '--only', project.findProperty('mcmacroOnly')
+    }
+    if (project.findProperty('mcmacroSearchRadiusChunks') != null) {
+        args '--search-radius-chunks', project.findProperty('mcmacroSearchRadiusChunks')
+    }
+    if (project.findProperty('mcmacroStrongholdPortalX') != null
+        && project.findProperty('mcmacroStrongholdPortalY') != null
+        && project.findProperty('mcmacroStrongholdPortalZ') != null) {
+        args '--stronghold-portal-x', project.findProperty('mcmacroStrongholdPortalX')
+        args '--stronghold-portal-y', project.findProperty('mcmacroStrongholdPortalY')
+        args '--stronghold-portal-z', project.findProperty('mcmacroStrongholdPortalZ')
+    }
+    if (project.findProperty('mcmacroReplayJsonl') != null) {
+        args '--replay-jsonl', project.findProperty('mcmacroReplayJsonl')
+    }
+    if (project.findProperty('mcmacroWriteWorld') != null) {
+        args '--write-world'
+    }
+}
+
+tasks.register('exportMCMacroSeedManifest', JavaExec) {
+    mkdir 'run_mcmacro_seed_manifest'
+    group = "MCMacro"
+    description = "Exports a seed-anchored MCMacro graph/resource manifest after verifying the first stronghold is 12-eye"
+    classpath sourceSets.main.runtimeClasspath
+    main 'mcmacro.MCMacroSeedManifestExporter'
+    workingDir projectDir
+    args '--seed', project.findProperty('mcmacroSeed') ?: '1'
+    args '--out', project.findProperty('mcmacroManifestOut') ?: '../MCMacro/seed_manifest.jsonl'
+    args '--run-dir', project.findProperty('mcmacroManifestRunDir') ?: 'run_mcmacro_seed_manifest'
+    args '--radius', project.findProperty('mcmacroManifestRadius') ?: '64000'
+    args '--near-radius', project.findProperty('mcmacroManifestNearRadius') ?: '2048'
+    args '--mid-radius', project.findProperty('mcmacroManifestMidRadius') ?: '8192'
+    args '--near-node-span', project.findProperty('mcmacroManifestNearNodeSpan') ?: '256'
+    args '--node-span', project.findProperty('mcmacroManifestNodeSpan') ?: '1000'
+    args '--outer-node-span', project.findProperty('mcmacroManifestOuterNodeSpan') ?: '4000'
+}
+
+tasks.register('verifyMCMacroSeedManifestStructures', JavaExec) {
+    mkdir 'run_mcmacro_manifest_verify'
+    group = "MCMacro"
+    description = "Checks manifest structure rows against vanilla StructureManager structure starts"
+    classpath sourceSets.main.runtimeClasspath
+    main 'mcmacro.MCMacroSeedManifestStructureVerifier'
+    workingDir projectDir
+    args '--manifest', project.findProperty('mcmacroManifest') ?: '../MCMacro/seed_manifest.jsonl'
+    args '--run-dir', project.findProperty('mcmacroManifestVerifyRunDir') ?: 'run_mcmacro_manifest_verify'
+    if (project.findProperty('mcmacroSeed') != null) {
+        args '--seed', project.findProperty('mcmacroSeed')
+    }
+    if (project.findProperty('mcmacroVerifyLimit') != null) {
+        args '--limit', project.findProperty('mcmacroVerifyLimit')
+    }
+    if (project.findProperty('mcmacroFilteredManifestOut') != null) {
+        args '--out-filtered', project.findProperty('mcmacroFilteredManifestOut')
+    }
+}
+
+tasks.register('exportMCMacroSeedManifestVerified') {
+    mkdir 'run_mcmacro_seed_manifest'
+    mkdir 'run_mcmacro_manifest_verify'
+    group = "MCMacro"
+    description = "Exports a seed manifest, then filters structure rows through vanilla StructureStart validation"
+    dependsOn classes
+    doLast {
+        def finalOut = file(project.findProperty('mcmacroManifestOut') ?: '../MCMacro/seed_manifest.jsonl')
+        def rawOut = file(project.findProperty('mcmacroRawManifestOut') ?: (finalOut.path + '.raw'))
+        finalOut.parentFile.mkdirs()
+        rawOut.parentFile.mkdirs()
+
+        javaexec {
+            classpath sourceSets.main.runtimeClasspath
+            main 'mcmacro.MCMacroSeedManifestExporter'
+            workingDir projectDir
+            args '--seed', project.findProperty('mcmacroSeed') ?: '1'
+            args '--out', rawOut.path
+            args '--run-dir', project.findProperty('mcmacroManifestRunDir') ?: 'run_mcmacro_seed_manifest'
+            args '--radius', project.findProperty('mcmacroManifestRadius') ?: '64000'
+            args '--near-radius', project.findProperty('mcmacroManifestNearRadius') ?: '2048'
+            args '--mid-radius', project.findProperty('mcmacroManifestMidRadius') ?: '8192'
+            args '--near-node-span', project.findProperty('mcmacroManifestNearNodeSpan') ?: '256'
+            args '--node-span', project.findProperty('mcmacroManifestNodeSpan') ?: '1000'
+            args '--outer-node-span', project.findProperty('mcmacroManifestOuterNodeSpan') ?: '4000'
+        }
+
+        javaexec {
+            classpath sourceSets.main.runtimeClasspath
+            main 'mcmacro.MCMacroSeedManifestStructureVerifier'
+            workingDir projectDir
+            args '--manifest', rawOut.path
+            args '--out-filtered', finalOut.path
+            args '--run-dir', project.findProperty('mcmacroManifestVerifyRunDir') ?: 'run_mcmacro_manifest_verify'
+            if (project.findProperty('mcmacroSeed') != null) {
+                args '--seed', project.findProperty('mcmacroSeed')
+            }
+        }
+    }
+}
+
+tasks.register('scanMCMacroStrongholdPortals', JavaExec) {
+    group = "MCMacro"
+    description = "Heuristic explorer for possible 12-eye stronghold portal seeds; use the Exact task for verified seed lists"
+    classpath sourceSets.main.runtimeClasspath
+    main 'mcmacro.MCMacroStrongholdPortalScanner'
+    workingDir projectDir
+    args '--start-seed', project.findProperty('mcmacroScanStart') ?: '0'
+    args '--count', project.findProperty('mcmacroScanCount') ?: '1000000'
+    args '--out', project.findProperty('mcmacroScanOut') ?: '../MCMacro/stronghold_12_eye_candidates.jsonl'
+    args '--threads', project.findProperty('mcmacroScanThreads') ?: Runtime.runtime.availableProcessors().toString()
+    args '--progress', project.findProperty('mcmacroScanProgress') ?: '100000'
+}
+
+tasks.register('scanMCMacroStrongholdPortalsExact', JavaExec) {
+    group = "MCMacro"
+    description = "Direct vanilla stronghold replay filter for seeds with actual generated 12-eye portals"
+    classpath sourceSets.main.runtimeClasspath
+    main 'mcmacro.MCMacroStrongholdPortalDirectScanner'
+    workingDir projectDir
+    if (project.findProperty('mcmacroScanStart') != null) {
+        args '--start-seed', project.findProperty('mcmacroScanStart')
+    }
+    if (project.findProperty('mcmacroScanSeedList') != null) {
+        args '--seed-list', project.findProperty('mcmacroScanSeedList')
+    }
+    args '--count', project.findProperty('mcmacroScanCount') ?: '100000'
+    args '--out', project.findProperty('mcmacroScanOut') ?: '../MCMacro/stronghold_12_eye_verified.jsonl'
+    if (project.findProperty('mcmacroScanState') != null) {
+        args '--state', project.findProperty('mcmacroScanState')
+    }
+    args '--run-dir', project.findProperty('mcmacroScanRunDir') ?: 'run_mcmacro_portal_exact_scan'
+    args '--progress', project.findProperty('mcmacroScanProgress') ?: '1'
+    if (project.findProperty('mcmacroScanStride') != null) {
+        args '--stride', project.findProperty('mcmacroScanStride')
+    }
+    if (project.findProperty('mcmacroScanThreads') != null) {
+        args '--threads', project.findProperty('mcmacroScanThreads')
+    }
+    if (project.findProperty('mcmacroRequireSnowyPortalBiome') != null) {
+        args '--require-snowy-portal-biome'
+    }
+    if (project.findProperty('mcmacroSnowyRadius') != null) {
+        args '--snowy-radius', project.findProperty('mcmacroSnowyRadius')
+    }
+    if (project.findProperty('mcmacroSnowyStep') != null) {
+        args '--snowy-step', project.findProperty('mcmacroSnowyStep')
+    }
+    if (project.findProperty('mcmacroSnowyY') != null) {
+        args '--snowy-y', project.findProperty('mcmacroSnowyY')
+    }
+    if (project.findProperty('mcmacroScanReset') != null) {
+        args '--reset-state'
+    }
+    if (project.findProperty('mcmacroScanKeepWorlds') != null) {
+        args '--keep-worlds'
+    }
+}
+
+tasks.register('writeMCMacroScannerClasspath') {
+    group = "MCMacro"
+    description = "Writes the runtime classpath used by the exact MCMacro scanner"
+    dependsOn classes
+    doLast {
+        def out = file(project.findProperty('mcmacroClasspathOut') ?: '../MCMacro/mcmacro_scanner_classpath.txt')
+        out.parentFile.mkdirs()
+        out.text = sourceSets.main.runtimeClasspath.asPath
+        println "Wrote MCMacro scanner classpath to ${out}"
+    }
+}
+
+idea.project.settings {
+    runConfigurations {
+        "Minecraft"(Application) {
+            mainClass = 'mcp.client.Start'
+            workingDirectory = "$projectDir/run"
+            moduleName = idea.module.name + '.main'
+        }
+    }
+}
