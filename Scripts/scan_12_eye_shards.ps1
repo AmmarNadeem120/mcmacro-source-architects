@@ -4,6 +4,7 @@ param(
     [long]$BaseSeed = 0,
     [string]$OutDir = "portal_seed_shards",
     [long]$Progress = 1000,
+    [string]$McpRebornDir = "",
     [switch]$Reset
 )
 
@@ -19,9 +20,18 @@ if ($Progress -lt 0) {
     throw "Progress must be non-negative."
 }
 
-$mcmacroDir = $PSScriptRoot
-$repoRoot = Split-Path -Parent $mcmacroDir
-$projectDir = Join-Path $repoRoot "MCP-Reborn-1.21"
+$parentDir = Split-Path -Parent $PSScriptRoot
+$mcmacroDir = if (Test-Path (Join-Path $parentDir "Native")) { $parentDir } else { $PSScriptRoot }
+$workspaceDir = Split-Path -Parent $mcmacroDir
+if (-not [string]::IsNullOrWhiteSpace($McpRebornDir)) {
+    $projectDir = $McpRebornDir
+} elseif (-not [string]::IsNullOrWhiteSpace($env:MCMACRO_MCP_REBORN_DIR)) {
+    $projectDir = $env:MCMACRO_MCP_REBORN_DIR
+} elseif (Test-Path (Join-Path $workspaceDir "MCP-Reborn-1.21\gradlew.bat")) {
+    $projectDir = Join-Path $workspaceDir "MCP-Reborn-1.21"
+} else {
+    $projectDir = Join-Path $mcmacroDir "MCP-Reborn-1.21"
+}
 $wrapperGradle = Join-Path $projectDir "gradlew.bat"
 $cachedGradle = Get-ChildItem -Path (Join-Path $env:USERPROFILE ".gradle\wrapper\dists\gradle-8.10-bin") -Filter "gradle.bat" -Recurse -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -like "*\gradle-8.10\bin\gradle.bat" } |
@@ -73,7 +83,7 @@ function Quote-JavaArg([string]$Value) {
     return $Value
 }
 
-$classpathGradleOut = "../MCMacro/$OutDir/scanner_classpath.txt"
+$classpathGradleOut = $classpathPath
 $gradleHome = Join-Path $env:USERPROFILE ".gradle"
 $prepareCommand = "cd /d " + (Quote-CmdArg $projectDir) `
     + " && call " + (Quote-CmdArg $prepareGradle) `
@@ -103,8 +113,8 @@ if ([string]::IsNullOrWhiteSpace($scannerClasspath)) {
 $processes = @()
 for ($i = 0; $i -lt $Shards; ++$i) {
     $shardName = "shard_{0:D3}" -f $i
-    $outRelative = "../MCMacro/$OutDir/$shardName.jsonl"
-    $stateRelative = "../MCMacro/$OutDir/$shardName.jsonl.state"
+    $outRelative = Join-Path $outDirPath "$shardName.jsonl"
+    $stateRelative = Join-Path $outDirPath "$shardName.jsonl.state"
     $runDirPath = Join-Path $tmpRunRoot "mcmacro_portal_${safeOutDirName}_$shardName"
     $runDir = $runDirPath
     $statePath = Join-Path $outDirPath "$shardName.jsonl.state"

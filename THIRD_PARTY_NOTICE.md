@@ -8,7 +8,7 @@ The Java applications in `Minecraft Integration` are project-authored, but they 
 
 `Third Party/gaider12eye` is an upstream source snapshot used as the basis for stronghold-layout generation in the native site-style prefilter. The surrounding MCMacro OpenCL orchestration and integration were developed for this project, but the upstream generator files are not original MCMacro work.
 
-The local upstream snapshot did not contain an obvious `LICENSE` or `COPYING` file when this package was assembled. Its README and source are included for attribution and reproducibility. Confirm the current upstream repository's redistribution terms before publishing this dependency beyond private patron access.
+The local upstream snapshot did not contain an obvious `LICENSE` or `COPYING` file when this package was assembled. Its README and source are included for attribution and reproducibility. Confirm the current upstream repository's redistribution terms before redistributing this dependency publicly.
 
 ## Manim and WorldEdit
 

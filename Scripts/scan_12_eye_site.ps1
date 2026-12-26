@@ -4,8 +4,10 @@ param(
     [UInt64]$Progress = 4096,
     [UInt32]$Batch = 4096,
     [UInt32]$Strongholds = 1,
+    [UInt32]$Threads = 0,
     [ValidateSet("auto", "opencl", "cpu")]
     [string]$Gpu = "auto",
+    [string]$McpRebornDir = "",
     [string]$CandidatesOut = "stronghold_12_eye_site_prefilter.jsonl",
     [string]$CandidatesState = "",
     [string]$VerifiedOut = "stronghold_12_eye_verified.jsonl",
@@ -22,14 +24,17 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$repoRoot = Split-Path -Parent $root
-$exe = Join-Path $root "portal_scan_site.exe"
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$parentDir = Split-Path -Parent $scriptDir
+$root = if (Test-Path (Join-Path $parentDir "Native\build.bat")) { $parentDir } else { $scriptDir }
+$nativeDir = if (Test-Path (Join-Path $root "Native\build.bat")) { Join-Path $root "Native" } else { $root }
+$workspaceDir = Split-Path -Parent $root
+$exe = Join-Path $nativeDir "portal_scan_site.exe"
 
 if (-not $NoBuild -or -not (Test-Path $exe)) {
-    Push-Location $root
+    Push-Location $nativeDir
     try {
-        & "$root\build.bat"
+        & (Join-Path $nativeDir "build.bat")
     } finally {
         Pop-Location
     }
@@ -39,9 +44,18 @@ if (-not (Test-Path $exe)) {
     throw "portal_scan_site.exe was not built."
 }
 
+$candidatesOutPath = if ([System.IO.Path]::IsPathRooted($CandidatesOut)) { $CandidatesOut } else { Join-Path $root $CandidatesOut }
+$verifiedOutPath = if ([System.IO.Path]::IsPathRooted($VerifiedOut)) { $VerifiedOut } else { Join-Path $root $VerifiedOut }
 if ([string]::IsNullOrWhiteSpace($CandidatesState)) {
-    $CandidatesState = "$CandidatesOut.state"
+    $candidatesStatePath = "$candidatesOutPath.state"
+} elseif ([System.IO.Path]::IsPathRooted($CandidatesState)) {
+    $candidatesStatePath = $CandidatesState
+} else {
+    $candidatesStatePath = Join-Path $root $CandidatesState
 }
+$CandidatesOut = $candidatesOutPath
+$CandidatesState = $candidatesStatePath
+$VerifiedOut = $verifiedOutPath
 
 $scanArgs = @(
     "--start-structure-seed", "$StartStructureSeed",
@@ -53,6 +67,9 @@ $scanArgs = @(
     "--out", "$CandidatesOut",
     "--state", "$CandidatesState"
 )
+if ($Threads -gt 0) {
+    $scanArgs += @("--threads", "$Threads")
+}
 if ($MaxSeconds -gt 0) {
     $scanArgs += @("--max-seconds", "$MaxSeconds")
 }
@@ -109,14 +126,22 @@ $deltaName = ".mcmacro_verify_delta_$PID.jsonl"
 $deltaPath = Join-Path $root $deltaName
 $deltaRows | Set-Content -Path $deltaPath -Encoding utf8
 
-$mcpRoot = Join-Path $repoRoot "MCP-Reborn-1.21"
+if (-not [string]::IsNullOrWhiteSpace($McpRebornDir)) {
+    $mcpRoot = $McpRebornDir
+} elseif (-not [string]::IsNullOrWhiteSpace($env:MCMACRO_MCP_REBORN_DIR)) {
+    $mcpRoot = $env:MCMACRO_MCP_REBORN_DIR
+} elseif (Test-Path (Join-Path $workspaceDir "MCP-Reborn-1.21\gradlew.bat")) {
+    $mcpRoot = Join-Path $workspaceDir "MCP-Reborn-1.21"
+} else {
+    $mcpRoot = Join-Path $root "MCP-Reborn-1.21"
+}
 $gradlew = Join-Path $mcpRoot "gradlew.bat"
 if (-not (Test-Path $gradlew)) {
-    throw "Could not find MCP-Reborn gradlew.bat at $gradlew"
+    throw "Could not find MCP-Reborn gradlew.bat at $gradlew (set -McpRebornDir or MCMACRO_MCP_REBORN_DIR)"
 }
 
-$candidateRel = "../MCMacro/$deltaName"
-$verifiedRel = "../MCMacro/$VerifiedOut"
+$candidateRel = $deltaPath
+$verifiedRel = $VerifiedOut
 
 Write-Host "Running exact MCP-Reborn verifier over $($deltaRows.Count) new candidate rows."
 Write-Host "Verified output: $VerifiedOut"

@@ -11,20 +11,24 @@ param(
     [UInt32]$SnowyRadius = 64,
     [UInt32]$SnowyStep = 16,
     [Nullable[Int32]]$SnowyY = $null,
+    [string]$McpRebornDir = "",
     [switch]$Reset,
     [switch]$NoBuild,
     [switch]$SkipVerify
 )
 
 $ErrorActionPreference = "Stop"
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$repoRoot = Split-Path -Parent $root
-$exe = Join-Path $root "portal_scan.exe"
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$parentDir = Split-Path -Parent $scriptDir
+$root = if (Test-Path (Join-Path $parentDir "Native\build.bat")) { $parentDir } else { $scriptDir }
+$nativeDir = if (Test-Path (Join-Path $root "Native\build.bat")) { Join-Path $root "Native" } else { $root }
+$workspaceDir = Split-Path -Parent $root
+$exe = Join-Path $nativeDir "portal_scan.exe"
 
 if (-not $NoBuild -or -not (Test-Path $exe)) {
-    Push-Location $root
+    Push-Location $nativeDir
     try {
-        & "$root\build.bat"
+        & (Join-Path $nativeDir "build.bat")
     } finally {
         Pop-Location
     }
@@ -34,8 +38,12 @@ if (-not (Test-Path $exe)) {
     throw "portal_scan.exe was not built."
 }
 
+$Out = if ([System.IO.Path]::IsPathRooted($Out)) { $Out } else { Join-Path $root $Out }
+$VerifiedOut = if ([System.IO.Path]::IsPathRooted($VerifiedOut)) { $VerifiedOut } else { Join-Path $root $VerifiedOut }
 if ([string]::IsNullOrWhiteSpace($State)) {
     $State = "$Out.state"
+} elseif (-not [System.IO.Path]::IsPathRooted($State)) {
+    $State = Join-Path $root $State
 }
 
 $args = @(
@@ -65,14 +73,22 @@ if ($SkipVerify) {
     exit 0
 }
 
-$mcpRoot = Join-Path $repoRoot "MCP-Reborn-1.21"
+if (-not [string]::IsNullOrWhiteSpace($McpRebornDir)) {
+    $mcpRoot = $McpRebornDir
+} elseif (-not [string]::IsNullOrWhiteSpace($env:MCMACRO_MCP_REBORN_DIR)) {
+    $mcpRoot = $env:MCMACRO_MCP_REBORN_DIR
+} elseif (Test-Path (Join-Path $workspaceDir "MCP-Reborn-1.21\gradlew.bat")) {
+    $mcpRoot = Join-Path $workspaceDir "MCP-Reborn-1.21"
+} else {
+    $mcpRoot = Join-Path $root "MCP-Reborn-1.21"
+}
 $gradlew = Join-Path $mcpRoot "gradlew.bat"
 if (-not (Test-Path $gradlew)) {
-    throw "Could not find MCP-Reborn gradlew.bat at $gradlew"
+    throw "Could not find MCP-Reborn gradlew.bat at $gradlew (set -McpRebornDir or MCMACRO_MCP_REBORN_DIR)"
 }
 
-$candidateRel = "../MCMacro/$Out"
-$verifiedRel = "../MCMacro/$VerifiedOut"
+$candidateRel = $Out
+$verifiedRel = $VerifiedOut
 
 Write-Host "Running exact MCP-Reborn verifier over native prefilter candidates."
 Write-Host "Verified output: $VerifiedOut"

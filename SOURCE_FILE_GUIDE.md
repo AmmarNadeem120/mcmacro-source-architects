@@ -9,16 +9,16 @@
 | `Native/src/portal_scan.c` | MCMacro | Slow native diagnostic scanner |
 | `Native/build.bat` | MCMacro | MSVC build for all native executables |
 | `Native/diagnose.bat` | MCMacro | Compiler/toolchain diagnostics |
-| `Native/Makefile` | MCMacro | Alternate Unix-like native build entry point |
-| `Native/gaider12eye_full/12-eye-main/src` | Third party | Build-local mirror of the adapted stronghold generator expected by `build.bat` |
+| `Native/Makefile` | MCMacro | Unix-like build for `mcmacro`, `portal_scan`, and `portal_scan_site` |
+| `Third Party/gaider12eye/src` | Third party | Upstream stronghold generator (`Gaider10/12-eye`) built into `portal_scan_site` |
 
 ## Java/Minecraft integration
 
 | File | Purpose |
 | --- | --- |
 | `MCMacroStrongholdPortalScanner.java` | Early heuristic scanner and diagnostics |
-| `MCMacroStrongholdPortalDirectScanner.java` | Direct stronghold/portal generation probe |
-| `MCMacroStrongholdPortalExactScanner.java` | Exact MCP-Reborn verification and snowy-surface metadata |
+| `MCMacroStrongholdPortalDirectScanner.java` | Authoritative MCP-Reborn portal verification and snowy-surface biome filter (wired to `scanMCMacroStrongholdPortalsExact`) |
+| `MCMacroStrongholdPortalExactScanner.java` | Full headless-server stronghold/portal verification variant |
 | `MCMacroSeedManifestExporter.java` | Verified portal-centered adaptive regional graph |
 | `MCMacroSeedManifestStructureVerifier.java` | Full vanilla structure-start validation |
 | `MCMacroVanillaExporter.java` | Headless vanilla world generation, schematics, entities, mutations, route solver, and world writer |
@@ -39,7 +39,7 @@
 
 ## Replay viewer
 
-Located in the Prototypers package:
+Expected static browser viewer components (not bundled in this repository; see `Docs/Viewer README.md`):
 
 | File | Purpose |
 | --- | --- |

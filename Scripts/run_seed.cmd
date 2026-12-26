@@ -9,11 +9,22 @@ set "SEED=%~1"
 shift /1
 
 set "SCRIPT_DIR=%~dp0"
-for %%I in ("%SCRIPT_DIR%.") do set "MCMACRO_DIR=%%~fI"
-for %%I in ("%MCMACRO_DIR%\..") do set "MCP_DIR=%%~fI"
-set "REBORN_DIR=%MCP_DIR%\MCP-Reborn-1.21"
-set "EXE=%MCMACRO_DIR%\mcmacro.exe"
-set "MANIFEST_DIR=%MCMACRO_DIR%\seed_manifests"
+for %%I in ("%SCRIPT_DIR%..") do set "REPO_DIR=%%~fI"
+set "NATIVE_DIR=%REPO_DIR%\Native"
+if not exist "%NATIVE_DIR%\build.bat" (
+    for %%I in ("%SCRIPT_DIR%.") do set "REPO_DIR=%%~fI"
+    set "NATIVE_DIR=%REPO_DIR%"
+)
+for %%I in ("%REPO_DIR%\..") do set "PARENT_DIR=%%~fI"
+if defined MCMACRO_MCP_REBORN_DIR (
+    set "REBORN_DIR=%MCMACRO_MCP_REBORN_DIR%"
+) else if exist "%PARENT_DIR%\MCP-Reborn-1.21\gradlew.bat" (
+    set "REBORN_DIR=%PARENT_DIR%\MCP-Reborn-1.21"
+) else (
+    set "REBORN_DIR=%REPO_DIR%\MCP-Reborn-1.21"
+)
+set "EXE=%NATIVE_DIR%\mcmacro.exe"
+set "MANIFEST_DIR=%REPO_DIR%\seed_manifests"
 
 set "SAFE_SEED=%SEED%"
 set "SAFE_SEED=%SAFE_SEED:-=neg_%"
@@ -44,9 +55,12 @@ goto parse_args
 
 :run
 if not exist "%EXE%" (
-    echo mcmacro.exe not found; building...
-    call "%MCMACRO_DIR%\build.bat"
-    if errorlevel 1 exit /b !errorlevel!
+    echo mcmacro.exe not found; building in "%NATIVE_DIR%"...
+    pushd "%NATIVE_DIR%"
+    call "%NATIVE_DIR%\build.bat"
+    set "BUILD_RC=!errorlevel!"
+    popd
+    if not "!BUILD_RC!"=="0" exit /b !BUILD_RC!
 )
 
 if not exist "%MANIFEST_DIR%" mkdir "%MANIFEST_DIR%"
@@ -60,7 +74,7 @@ if not exist "%REBORN_DIR%\gradlew.bat" (
     exit /b 2
 )
 echo Generating verified vanilla seed manifest for %SEED%...
-cmd /c "cd /d "%REBORN_DIR%" && gradlew.bat exportMCMacroSeedManifestVerified -PmcmacroSeed=%SEED% -PmcmacroManifestOut=../MCMacro/seed_manifests/seed_%SAFE_SEED%.jsonl -PmcmacroRawManifestOut=../MCMacro/seed_manifests/seed_%SAFE_SEED%.jsonl.raw --console=plain"
+cmd /c "cd /d "%REBORN_DIR%" && gradlew.bat exportMCMacroSeedManifestVerified -PmcmacroSeed=%SEED% -PmcmacroManifestOut=%MANIFEST% -PmcmacroRawManifestOut=%RAW_MANIFEST% --console=plain"
 if errorlevel 1 exit /b !errorlevel!
 
 :run_sim

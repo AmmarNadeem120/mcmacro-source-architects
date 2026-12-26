@@ -63,13 +63,13 @@ movement versus placement, and the final `MOVE / PLACE` event process.
 manim -pqh wandering_explainer.py WanderCompressionExplainer
 ```
 
-Use `-pql` for a quick timing preview. The scene is paced against the section
-beginning near `05:04` in `MinecraftSimulation.txt` and contains no embedded
-audio, so it can be placed directly under the edited narration.
+Use `-pql` for a quick timing preview. The scene runs approximately 73 seconds
+with no embedded audio, so it can be placed directly under narration.
 
 ## Replay visualization
 
-`replay_visual.py` reads `../MCMacro/replay_updated.jsonl` at render time and
+`replay_visual.py` reads `../MCMacro/replay_updated.jsonl` by default (override
+with the `MCMACRO_REPLAY` environment variable) and
 turns its recorded milestones into a compact cinematic replay: Overworld
 resource traffic, snow-golem formation, the three stronghold route blasts,
 portal entry, all ten End crystals, and the dragon health sequence.

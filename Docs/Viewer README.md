@@ -1,13 +1,13 @@
 # MCMacro Replay Viewer
 
-Static browser viewer for `MCMacro` rich replay ledgers.
+Static browser viewer specification for `MCMacro` rich replay ledgers (`replay.jsonl`).
 
-Open `index.html` in a browser, choose a `replay.jsonl` file produced by:
+Generate a replay ledger with:
 
 ```powershell
-cd D:\thesi\Code\MCP\MCMacro
-.\mcmacro.exe --seed 42 --runtime-seconds 10 --replay replay.tsv --replay-jsonl replay.jsonl --schem-dir schems
+.\Native\mcmacro.exe --seed 42 --runtime-seconds 10 --replay replay.tsv --replay-jsonl replay.jsonl --schem-dir schems
 ```
 
-The viewer reads the JSONL locally in your browser. It does not upload files or require a server.
+Open the viewer's `index.html` in a browser and select the generated `replay.jsonl`. The viewer parses the JSONL locally in the browser without uploading files or requiring a backend server.
 
+Note: The static frontend assets (`index.html`, `styles.css`, `app.js`) are not currently committed to this repository.

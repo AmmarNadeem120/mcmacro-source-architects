@@ -1,144 +1,129 @@
-# MCMacro - Source Architects
+# MCMacro
 
-Thank you for supporting the source tier. This folder contains the project-authored source, build automation, Minecraft integration layer, visualization scripts, and development references. It intentionally does **not** duplicate the executables, viewer, replays, schematics, worlds, or rendered videos in the `Prototypers` package. Source Architects should download and keep both folders together.
+Event-driven stochastic simulation engine for investigating whether emergent vanilla Minecraft mechanics can defeat the Ender Dragon without player intervention.
 
-## Source map
+Built in C, C++, OpenCL, Java (MCP-Reborn 1.21), PowerShell/Batch, and Python (Manim), MCMacro compresses billions of routine game ticks into continuous-time exponential waiting times while explicitly tracking the rare events, finite resources, spatial transport, and failure states that govern the end-to-end chain:
+
+```text
+12-eye portal seed discovery -> Enderman pumpkin & TNT transport -> snow golem creation
+-> hostile-mob excavation -> End portal transfer -> End crystal destruction -> dragon death
+```
+
+## Repository map
 
 ### `Native/src/mcmacro.c`
 
-The main C simulation engine. Major responsibilities include:
+Main event-driven Monte Carlo simulator in C11. Major subsystems:
 
-- CLI and configuration parsing
-- Seed-manifest graph loading
-- Event-driven Monte Carlo clocks
-- Aggregate mob/resource populations
-- Promotion of consequential blocks into persistent carriers
-- Enderman movement, pickup, placement, and carrier transfer
-- Snow-golem creation, routing, encounters, and survival
-- TNT extraction, transport, staging, and ignition
-- Stronghold route milestone state
-- End transfer, clutter/routes, crystal destruction, and dragon damage
-- RNG-help behavior
-- TSV and rich JSONL replay output
-- Multi-seed and multi-RNG process orchestration
-- Best-run selection and world-export invocation
+- CLI configuration and RNG/seed management
+- Adaptive seed-manifest graph loading (192x192 explicit macro-biome grid plus 8 far-world boundary nodes)
+- Continuous-time exponential clocks and calibrated pickup/placement competition models
+- Promotion of consequential blocks (carved pumpkins, TNT) into tracked persistent carriers
+- Enderman random walks, pickups, placements, and multi-generation loose-block diffusion
+- Snow-golem creation, regional wandering, hostile-mob encounters, and survival
+- Stronghold route excavation, voxel-connectivity checks, and Sponge v3 `.schem` milestone snapshots
+- End transfer, clutter accumulation, crystal-tower routes, and dragon vulnerability/damage mechanics
+- Compact TSV and rich JSONL replay provenance ledgers
+- Multi-seed and multi-RNG parallel batch orchestration (`--seed-list`, `--seed-count`, `--rng-count`, `--jobs`) and vanilla world export invocation
 
-Start with `main`, the option/help block, simulation initialization, the hybrid-chain loop, replay writers, and batch runners. The file is intentionally large because simulation state transitions are kept close to the model they mutate.
+Start with `main`, `parse_args`, `macro_generate_graph`, `run_hybrid_chain_mode`, the replay writers, and the batch runners.
 
 ### `Native/src/portal_scan_site.cpp`
 
-The high-throughput 12-eye prefilter. It:
+High-throughput 12-eye stronghold portal prefilter in C++20 with dynamic OpenCL GPU acceleration:
 
-- Enumerates 48-bit structure seeds.
-- Generates portal-room-capable stronghold layouts.
-- Expands each structure seed through all 65,536 high world-seed bits.
-- Executes the portal-eye Xoroshiro test on CPU or OpenCL.
-- Supports elapsed-time and candidate-count stop conditions.
-- Writes resumable JSONL plus a state cursor.
+- Enumerates 48-bit structure seeds and generates candidate portal-room stronghold layouts
+- Expands each structure seed across all 65,536 upper world-seed bits
+- Evaluates the vanilla 1.21 Xoroshiro128++ portal-eye rolls using a precomputed branchless 4-bit nibble GF(2) state-skip table on OpenCL or multithreaded CPU (`--threads N`)
+- Supports wall-clock and candidate-count stop limits with resumable JSONL output and `.state` cursor checkpoints
 
-The output is only a prefilter. Exact Java verification is mandatory.
+Output rows are prefilter candidates only; exact vanilla Java verification is mandatory.
 
 ### `Native/src/portal_scan.c`
 
-The slower native diagnostic scanner used to check assumptions with explicit chunk-radius probing. It is retained as a correctness/debugging comparison, not the recommended bulk path.
+Slower diagnostic C scanner using explicit chunk-radius probing, retained as a reference for checking RNG assumptions rather than bulk search.
 
 ### `Minecraft Integration/java/mcmacro`
 
-Six project-authored Java applications designed to live inside MCP-Reborn 1.21:
+Six Java applications targeting an MCP-Reborn 1.21 workspace:
 
-- `MCMacroStrongholdPortalScanner`: early heuristic/diagnostic scanning.
-- `MCMacroStrongholdPortalDirectScanner`: direct generation probing.
-- `MCMacroStrongholdPortalExactScanner`: authoritative portal verification.
-- `MCMacroSeedManifestExporter`: adaptive seed-centered biome and structure graph.
-- `MCMacroSeedManifestStructureVerifier`: validates real vanilla `StructureStart` instances.
-- `MCMacroVanillaExporter`: exact terrain capture, Sponge schematics, replay mutations, route solving, entities, and playable world writing.
+- `MCMacroStrongholdPortalScanner`: fast heuristic ring/layout scanner (no terrain generation).
+- `MCMacroStrongholdPortalDirectScanner`: authoritative exact portal verifier wired to the `scanMCMacroStrongholdPortalsExact` Gradle task, including vanilla surface-height snowy-biome filtering.
+- `MCMacroStrongholdPortalExactScanner`: full headless-server portal verification variant.
+- `MCMacroSeedManifestExporter`: adaptive portal-centered biome and structure graph exporter.
+- `MCMacroSeedManifestStructureVerifier`: validates candidate manifest entries against real vanilla `StructureStart` instances.
+- `MCMacroVanillaExporter`: headless vanilla terrain capture, Sponge v3 `.schem` export, replay-mutation overlays, route solving, entities, and playable Minecraft Java world writing.
 
-`Minecraft Integration/build.gradle` is the working MCP-Reborn build file containing the MCMacro Gradle task registrations. It is supplied as an integration reference, not as a standalone build: obtain a matching MCP-Reborn 1.21 workspace, copy the Java package into `src/main/java`, and merge the MCMacro tasks from the provided Gradle file.
-
-### `Replay Viewer Source`
-
-The viewer's HTML/CSS/JavaScript is already present in the Prototypers package because static browser applications necessarily ship their source. It is not duplicated here. `Viewer README.md` points to the corresponding files and documents the architecture.
+`Minecraft Integration/build.gradle` contains the Gradle `JavaExec` task definitions for an MCP-Reborn 1.21 workspace. Copy `Minecraft Integration/java/mcmacro` into the MCP-Reborn `src/main/java/mcmacro` directory and merge the MCMacro task blocks into its `build.gradle`.
 
 ### `Manim`
 
-Python source for all rendered explainers and replay scenes:
+Python Manim Community scenes for explaining the statistical model and visualizing recorded JSONL replays:
 
-- `sim_explainer.py`
-- `wandering_explainer.py`
-- `replay_visual.py`
-- `end_accumulation_3d.py`
-- `end_crystal_routes.py`
-- `dragon_healthbar.py`
-- `dragon_waiting_montage.py`
+- `sim_explainer.py`: tick-compression and macro-map overview
+- `wandering_explainer.py`: regional random-walk compression explainer
+- `replay_visual.py`: data-driven 2D replay, timelines, scale comparison, and single-pumpkin provenance
+- `end_accumulation_3d.py`: rotating 3D End debris and tower-route accumulation
+- `end_crystal_routes.py`: End golem routing and crystal-destruction sequence
+- `dragon_healthbar.py`: transparent boss-bar damage overlay
+- `dragon_waiting_montage.py`: multi-million-year dragon damage timeline and cutaway
 
-The Manim README lists each class and command. Several scenes load replay files using paths relative to the original workspace; update those constants or reproduce the adjacent folder layout before rendering.
+See [Manim/README.md](Manim/README.md) for scene classes and render commands. Override the default replay path with the `MCMACRO_REPLAY` environment variable.
 
 ### `Scripts`
 
-Windows build, seed-search, public seed import, exact verification, seed-manifest, vanilla export, and world-export wrappers. `run_seed.cmd` is the normal seed-anchored entry point.
+Windows Batch and PowerShell wrappers for seed-anchored runs (`run_seed.cmd`), GPU prefilter + Java verification (`scan_12_eye_site.ps1`), public seed catalog import and snowy-biome filtering (`import_seed_finder_12_eye.ps1`, `scan_seed_finder_snowy_12_eye.ps1`), diagnostic scans (`scan_12_eye_native.ps1`, `scan_12_eye_shards.ps1`), and vanilla world/schematic export (`export_vanilla_world.cmd/.ps1`, `run_end_schem_export_quick.cmd`).
 
 ### `Third Party/gaider12eye`
 
-A snapshot of the stronghold-generation source used while adapting the fast site-style scanner. It is not project-authored. See `THIRD_PARTY_NOTICE.md` and the upstream README. The checked-in snapshot does not contain an obvious license file, so confirm upstream redistribution terms before republishing this source outside the patron package.
-
-The same small dependency snapshot is mirrored at `Native/gaider12eye_full/12-eye-main` because that is the relative path consumed by the original `build.bat`. The copy under `Third Party` is the clearly labeled reference; the copy under `Native` makes the preserved build layout work without manual rearrangement.
+Upstream stronghold-layout generator snapshot (`Gaider10/12-eye`) consumed directly by `Native/src/portal_scan_site.cpp`, `Native/build.bat`, and `Native/Makefile`. See [THIRD_PARTY_NOTICE.md](THIRD_PARTY_NOTICE.md) and the upstream README.
 
 ### `Docs`
 
-- `PROJECT_README.md`: technical model and command reference.
-- `DEVLOG_NOTES.md` is in the Prototypers package to avoid duplication.
-- `SOURCE_FILE_GUIDE.md`: file-by-file ownership and build notes.
-- `PACKAGE_MANIFEST.txt`: generated file inventory and hashes.
+- [Docs/PROJECT_README.md](Docs/PROJECT_README.md): full simulation model, calibration notes, seed-filtering workflow, and CLI reference.
+- [Docs/Viewer README.md](Docs/Viewer%20README.md): notes on the local browser JSONL replay viewer interface.
+- [SOURCE_FILE_GUIDE.md](SOURCE_FILE_GUIDE.md): file-by-file ownership and data contract summary.
+- [THIRD_PARTY_NOTICE.md](THIRD_PARTY_NOTICE.md): external dependency and license notes.
+- [PACKAGE_MANIFEST.txt](PACKAGE_MANIFEST.txt): SHA-256 inventory of tracked repository files.
 
 ## Build requirements
 
 ### Native tools
 
-- Windows x64
-- Visual Studio Build Tools with MSVC C/C++
-- OpenCL headers/import library supplied by the installed SDK/toolchain as expected by `build.bat`
+- Windows x64 with Visual Studio Build Tools (MSVC C11 / C++20) or GCC/Clang
+- OpenCL runtime (`OpenCL.dll` on Windows, `libOpenCL.so.1` on Linux) for GPU prefiltering in `portal_scan_site` (loaded dynamically at runtime; falls back to multithreaded CPU if unavailable)
 
 ```bat
-cd /d "path\to\Source Architects\Native"
+cd Native
 build.bat
 ```
 
-### Java/Minecraft tools
+On Unix-like toolchains, `Native/Makefile` builds `mcmacro`, `portal_scan`, and `portal_scan_site`:
+
+```sh
+cd Native
+make
+```
+
+### Java / Minecraft integration
 
 - JDK 21
-- A matching MCP-Reborn 1.21 workspace
-- Gradle wrapper/dependencies supplied by that workspace
+- Matching MCP-Reborn 1.21 workspace (Minecraft and MCP-Reborn source are not redistributed in this repository)
 
-Copy `Minecraft Integration/java/mcmacro` to the MCP-Reborn `src/main/java/mcmacro` directory and merge the MCMacro task blocks from the supplied `build.gradle`. MCP-Reborn and Minecraft source are deliberately not redistributed in this package.
+Copy `Minecraft Integration/java/mcmacro` into `<MCP-Reborn-1.21>/src/main/java/mcmacro` and merge the MCMacro tasks from `Minecraft Integration/build.gradle`.
 
-### Manim
+### Manim visualizations
 
-- Python supported by the installed Manim Community release
-- Manim and its native dependencies, including FFmpeg
+- Python 3.10+ with Manim Community and FFmpeg installed
 
-See `Manim/README.md` for exact render commands.
-
-## Reproducibility and generated data
-
-The Source Architects folder contains source and automation. Large fixtures and observable outputs live in Prototypers:
-
-- Use `Prototypers/Data/Seeds` as scanner/verifier fixtures.
-- Use `Prototypers/Data/Replays` as simulator/viewer fixtures.
-- Use `Prototypers/Schematics/Development Museum` for exporter regressions.
-- Use `Prototypers/Worlds` for world-writer and route-solver validation.
-
-## What is project-authored
-
-The C simulation, C++/OpenCL wrapper/backend, Java MCMacro applications, PowerShell/batch automation, replay viewer, and Manim scripts are project work. Minecraft, MCP-Reborn, WorldEdit, Manim itself, and the adapted native stronghold generator are external dependencies or truth sources.
+See [Manim/README.md](Manim/README.md) for render commands.
 
 ## Known limitations
 
-- The Java source is coupled to mappings and internal APIs from the matching MCP-Reborn version.
-- The native scanner's candidates must always pass exact Java verification.
-- The browser replay reconstructs some between-event visuals deterministically because the ledger does not contain every local step.
-- End clutter, dragon erosion, and route explosions are constrained reconstructions over exact vanilla terrain, not trillion-year tick-perfect block histories.
-- Some scripts contain defaults based on the original `D:\thesi\Code\MCP` layout; use their named path parameters when installed elsewhere.
-
-## Redistribution
-
-This source package is provided for the patron's personal use. Review and preserve all upstream licenses and terms before redistributing binaries or derivative source.
+- **MCP-Reborn path discovery**: Scripts under `Scripts/` look for `MCP-Reborn-1.21` beside the repository root by default; override with `-McpRebornDir <path>` (PowerShell) or the `MCMACRO_MCP_REBORN_DIR` environment variable.
+- **Platform coverage**: Parallel batch orchestration (`--seed-list`, `--seed-count`, `--rng-count`) and `--export-world` in `mcmacro.c` are currently implemented for Windows (`_WIN32`).
+- **Java mapping coupling**: The Java tools depend on Minecraft 1.21 internals exposed through MCP-Reborn.
+- **Prefilter vs. truth**: Output from `portal_scan_site.exe` and `portal_scan.exe` must always pass exact Java verification (`scanMCMacroStrongholdPortalsExact`).
+- **Replay & End reconstructions**: End clutter, dragon erosion, and local route explosions are constrained reconstructions over exact vanilla terrain, not tick-by-tick histories.
+- **Gzipped NBT templates**: `mcmacro.c` parses raw or store-compressed NBT without a full DEFLATE inflater, falling back to distilled structure arenas when vanilla gzipped `.nbt` templates are provided.
+- **Third-party licensing**: Confirm upstream license terms for `Gaider10/12-eye` before public redistribution (see [THIRD_PARTY_NOTICE.md](THIRD_PARTY_NOTICE.md)).

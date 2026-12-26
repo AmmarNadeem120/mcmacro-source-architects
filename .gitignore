@@ -1,0 +1,32 @@
+# Native build outputs
+Native/build/
+Native/mcmacro
+Native/mcmacro.exe
+Native/portal_scan
+Native/portal_scan.exe
+Native/portal_scan_site
+Native/portal_scan_site.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+
+# Simulation outputs & caches
+replay.tsv
+replay.jsonl
+*.state
+*.tmp.html
+*.tmp.js
+.mcmacro_verify_delta_*.jsonl
+batch_runs/
+portal_seed_runs/
+portal_seed_shards/
+schems/
+seed_manifests/
+worlds/
+world_seed_*.svg
+
+# Manim renders & Python caches
+Manim/media/
+__pycache__/
+*.pyc

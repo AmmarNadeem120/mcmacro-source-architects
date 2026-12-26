@@ -19,9 +19,10 @@ explosions, equivalent events processed, failed branches, and elapsed years.
 
 ## Build
 
-From this folder:
+From the `Native/` directory:
 
 ```bat
+cd Native
 build.bat
 ```
 
@@ -31,13 +32,13 @@ If the build fails on Windows, run:
 diagnose.bat
 ```
 
-With a Unix-like C toolchain:
+With a Unix-like C toolchain (from `Native/`):
 
 ```sh
 cc -O3 -march=native -flto -std=c11 src/mcmacro.c -lm -o mcmacro
 ```
 
-With MSVC:
+With MSVC (from `Native/`):
 
 ```bat
 cl /O2 /std:c11 src\mcmacro.c /Fe:mcmacro.exe
@@ -70,34 +71,49 @@ The old milestone scheduler is no longer the default; use
 Useful options:
 
 ```text
---seed N          Reproducible RNG seed.
-                  For real seed-anchored worlds, prefer run_seed.cmd SEED.
+--seed N          World-generation seed for biomes and structures.
+                  For real seed-anchored worlds, prefer Scripts/run_seed.cmd SEED.
+--rng-seed N      Event RNG seed. Default: randomized each run.
 --quiet           Print only the final summary.
 --runtime-seconds N
                   Use about N real wall-clock seconds as a search budget
                   and print whatever progress was reached. Fractional values
                   are allowed, for example 0.5. The run can still end earlier
                   if the modeled chain reaches a terminal state.
+--seed-manifest PATH
+                  Load a vanilla seed manifest exported by MCP-Reborn.
+--rng-help N      Favorable-RNG assist from 0 to 100. Default: 0.
 --world-radius N  Effective generated-world radius represented by far nodes.
                   Default: 60000000.
 --structure-scale local|realistic
                   `local` uses only structures attached to explicit nodes.
-                  `realistic` adds four far-world nodes that represent the
-                  rest of the world outside the explicit graph.
+                  `realistic` adds eight far-world nodes (N, S, W, E, NW, NE,
+                  SW, SE) representing the world outside the explicit graph.
                   Default: realistic.
 --replay PATH     Write replay TSV. Default: replay.tsv.
---schem-dir DIR   Write lazy local-voxel .schem milestone snapshots.
+--replay-jsonl PATH
+                  Write rich JSONL replay provenance ledger. Default: replay.jsonl.
+--schem-dir DIR   Write lazy local-voxel .schem milestone snapshots. Default: schems/schem.
+--no-schems       Disable schematic snapshot export.
 --world-svg PATH  Write an SVG map of the generated macro-biome world.
 --world-only      Write requested world outputs, then exit without simulating.
+--export-world    After the run, invoke vanilla schematic and Minecraft world export.
+--world-export-name NAME
+                  Folder name for --export-world.
+--export-example-schems
+                  Write legacy illustrative schematic arenas and exit.
 --seed-count N    Run N seeds, starting at --seed and incrementing by 1.
 --seed-list PATH  Run seeds from a scanner JSONL file or a plain seed list.
                   The parent copies only the best replay/schems back to the
                   requested output paths.
+--rng-count N     Run N event-RNG histories on the same --seed and keep the best.
 --jobs N          Number of simultaneous child processes, max 1000.
                   By itself, this runs N event-RNG histories on the same seed.
                   With --seed-list, it is only the parallel worker count.
 --batch-dir DIR   Directory for multi-seed logs and artifacts.
                   Default: batch_runs.
+--calibration-report
+                  Print derived pickup-wait calibration math and exit.
 --hybrid-pumpkin  Run the v2 pumpkin logistics test instead of the dragon chain.
 --hybrid-tnt      Run the v2 mansion TNT logistics test instead of the dragon chain.
 --hybrid-chain    Same as no mode; kept for script compatibility.
@@ -230,8 +246,8 @@ The exact MCP-Reborn verifier is the source of truth. The recommended fast
 search path is the site-style prefilter followed by the exact verifier:
 
 ```powershell
-cd D:\thesi\Code\MCP\MCMacro
-C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -ExecutionPolicy Bypass -File .\scan_12_eye_site.ps1 `
+cd <path-to-repo>\Scripts
+powershell.exe -ExecutionPolicy Bypass -File .\scan_12_eye_site.ps1 `
   -Count 999999999 `
   -Batch 4096 `
   -Progress 50000 `
@@ -268,7 +284,9 @@ Useful native knobs:
 -Count N               number of structure seeds to scan
 -Batch N               structure seeds per layout batch
 -Strongholds N         first N strongholds to candidate-check; default 1
+-Threads N             CPU worker threads for layout generation and CPU scan; default all cores
 -Gpu auto|opencl|cpu   GPU backend selection; default auto
+-McpRebornDir PATH     Optional override for MCP-Reborn-1.21 workspace location
 -SnowyRadius N         radius around the exact portal center for snowy metadata
 -SnowyStep N           sample spacing for snowy metadata
 -MaxSeconds S          stop the prefilter after about S real seconds
@@ -309,12 +327,12 @@ You can also start from the public catalog at
 `https://minecraft-seed-finder.vercel.app/` and keep only imported 12-eye seeds
 whose verified portal lies directly or nearly directly under a snowy biome:
 
-```bat
-cd D:\thesi\Code\MCP\MCMacro
-C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -ExecutionPolicy Bypass -File .\scan_seed_finder_snowy_12_eye.ps1 ^
-  -Radius 64 ^
-  -Step 16 ^
-  -Threads 1 ^
+```powershell
+cd <path-to-repo>\Scripts
+powershell.exe -ExecutionPolicy Bypass -File .\scan_seed_finder_snowy_12_eye.ps1 `
+  -Radius 64 `
+  -Step 16 `
+  -Threads 1 `
   -Reset
 ```
 
@@ -405,7 +423,7 @@ mcmacro.exe --seed 42 --schem-dir schems/schem_hybrid_chain --hybrid-carriers 50
 
 The current TNT logistics model is intentionally stricter than the earlier
 prototype. Woodland mansion TNT carriers now leave the room into a generated
-192x192 explicit macro-biome graph plus four far-world boundary nodes. Each
+192x192 explicit macro-biome graph plus eight far-world boundary nodes (N, S, W, E, NW, NE, SW, SE). Each
 explicit node represents about a 1000x1000 block area, so the playable graph
 spans about 192k by 192k blocks. The far nodes represent the rest of the
 configured world radius. The mansion and stronghold attach to distant biome
@@ -428,7 +446,7 @@ By default, structure resources are explicit graph resources plus far-node
 resources. Each generated explicit outpost source contributes 3 carved
 pumpkins, and each explicit woodland mansion source contributes 2 TNT. In
 `--structure-scale realistic` mode, the remaining 60M-radius world is
-compressed into the four far nodes: far-node resources can be picked up there,
+compressed into the eight far nodes: far-node resources can be picked up there,
 but the carrier must wander back into the explicit graph through a boundary
 return event. These resources are finite counters, not free scripted pickups:
 the simulator samples how many ordinary legal block choices happen before an

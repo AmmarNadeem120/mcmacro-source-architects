@@ -9,6 +9,7 @@
 #include <climits>
 #include <cmath>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -16,10 +17,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <dlfcn.h>
 #endif
 
-#include "../gaider12eye_full/12-eye-main/src/lib.h"
-#include "../gaider12eye_full/12-eye-main/src/stronghold_generator/StrongholdGenerator.h"
+#include "../../Third Party/gaider12eye/src/lib.h"
+#include "../../Third Party/gaider12eye/src/stronghold_generator/StrongholdGenerator.h"
 
 #define XRSR_MIX1 0xbf58476d1ce4e5b9ULL
 #define XRSR_MIX2 0x94d049bb133111ebULL
@@ -43,6 +46,7 @@ struct Options {
     uint64_t progress = 4096;
     uint32_t batch = 4096;
     uint32_t strongholds = 1;
+    uint32_t threads = 0;
     const char *gpu_mode = "auto";
     const char *out_path = "stronghold_12_eye_site_prefilter.jsonl";
     const char *state_path = nullptr;
@@ -97,6 +101,7 @@ struct BatchResult {
 };
 
 static XrsrMatrix g_pre_eye_skip;
+static Xrsr128 g_pre_eye_skip_nibbles[32][16];
 static int g_pre_eye_rolls = 0;
 
 static uint64_t parse_u64(const char *text) {
@@ -189,6 +194,38 @@ static void matrix_skip(XrsrMatrix *matrix, int rolls) {
     }
 }
 
+static void build_skip_nibble_table(const XrsrMatrix *matrix, Xrsr128 table[32][16]) {
+    for (int nib = 0; nib < 32; nib++) {
+        int base = nib * 4;
+        table[nib][0] = Xrsr128{0, 0};
+        for (int val = 1; val < 16; val++) {
+            int lsb = val & -val;
+            int bit = 0;
+            while ((1 << bit) != lsb) {
+                bit++;
+            }
+            int prev = val ^ lsb;
+            table[nib][val].lo = table[nib][prev].lo ^ matrix->elem[base + bit].lo;
+            table[nib][val].hi = table[nib][prev].hi ^ matrix->elem[base + bit].hi;
+        }
+    }
+}
+
+static inline void apply_skip_nibbles(Xrsr128 *rng, const Xrsr128 table[32][16]) {
+    uint64_t in_lo = rng->lo;
+    uint64_t in_hi = rng->hi;
+    uint64_t out_lo = 0;
+    uint64_t out_hi = 0;
+    for (int nib = 0; nib < 16; nib++) {
+        const Xrsr128 &a = table[nib][(in_lo >> (nib * 4)) & 0xFULL];
+        const Xrsr128 &b = table[nib + 16][(in_hi >> (nib * 4)) & 0xFULL];
+        out_lo ^= a.lo ^ b.lo;
+        out_hi ^= a.hi ^ b.hi;
+    }
+    rng->lo = out_lo;
+    rng->hi = out_hi;
+}
+
 static int count_selector_box(int min_x, int min_y, int min_z, int max_x, int max_y, int max_z) {
     int rolls = 0;
     for (int y = min_y; y <= max_y; y++) {
@@ -238,7 +275,7 @@ static uint64_t decoration_seed(uint64_t world_seed, int32_t chunk_x, int32_t ch
 static bool has_12_eyes(uint64_t world_seed, int32_t portal_chunk_x, int32_t portal_chunk_z) {
     Xrsr128 rng;
     xrsr_seed(&rng, decoration_seed(world_seed, portal_chunk_x, portal_chunk_z) + PORTAL_ROOM_FEATURE_SALT);
-    apply_matrix(&rng, &g_pre_eye_skip);
+    apply_skip_nibbles(&rng, g_pre_eye_skip_nibbles);
     for (int i = 0; i < 12; i++) {
         if ((xrsr_long(&rng) >> 40) < 0xe66667ULL) {
             return false;
@@ -427,8 +464,11 @@ static void debug_world_seed(uint64_t world_seed, bool superflat) {
     }
 }
 
-static void generate_layouts_for_range(uint64_t start, uint64_t end, uint32_t strongholds, bool superflat, std::vector<CandidateLayout> *out) {
+static void generate_layouts_for_subrange(uint64_t start, uint64_t end, uint32_t strongholds, bool superflat, std::vector<CandidateLayout> *out) {
     out->clear();
+    if (start >= end) {
+        return;
+    }
     if (strongholds == 1) {
         std::vector<Layout> site_layouts;
         site_layouts.resize((size_t)(end - start) * 4 + 1024);
@@ -461,7 +501,49 @@ static void generate_layouts_for_range(uint64_t start, uint64_t end, uint32_t st
     }
 }
 
+static void generate_layouts_for_range(uint64_t start, uint64_t end, uint32_t strongholds, bool superflat, uint32_t threads, std::vector<CandidateLayout> *out) {
+    out->clear();
+    uint64_t span = end > start ? (end - start) : 0;
+    if (span == 0) {
+        return;
+    }
+    uint32_t workers = threads > 1 ? threads : 1;
+    if (workers == 1 || span < 64) {
+        generate_layouts_for_subrange(start, end, strongholds, superflat, out);
+        return;
+    }
+    if ((uint64_t)workers > span) {
+        workers = (uint32_t)span;
+    }
+    std::vector<std::vector<CandidateLayout>> partial(workers);
+    std::vector<std::thread> pool;
+    pool.reserve(workers);
+    for (uint32_t t = 0; t < workers; t++) {
+        uint64_t sub_start = start + (span * t) / workers;
+        uint64_t sub_end = start + (span * (t + 1)) / workers;
+        pool.emplace_back([&, t, sub_start, sub_end]() {
+            generate_layouts_for_subrange(sub_start, sub_end, strongholds, superflat, &partial[t]);
+        });
+    }
+    size_t total = 0;
+    for (uint32_t t = 0; t < workers; t++) {
+        pool[t].join();
+        total += partial[t].size();
+    }
+    out->reserve(total);
+    for (uint32_t t = 0; t < workers; t++) {
+        out->insert(out->end(), partial[t].begin(), partial[t].end());
+    }
+}
+
 #ifdef _WIN32
+#define MCMACRO_CL_CALL __stdcall
+using OpenCLLibHandle = HMODULE;
+#else
+#define MCMACRO_CL_CALL
+using OpenCLLibHandle = void *;
+#endif
+
 typedef int32_t cl_int;
 typedef uint32_t cl_uint;
 typedef uint64_t cl_ulong;
@@ -486,28 +568,29 @@ typedef uintptr_t cl_mem_flags;
 #define CL_DEVICE_NAME 0x102B
 #define CL_PROGRAM_BUILD_LOG 0x1183
 
-typedef cl_int (__stdcall *PFN_clGetPlatformIDs)(cl_uint, cl_platform_id *, cl_uint *);
-typedef cl_int (__stdcall *PFN_clGetDeviceIDs)(cl_platform_id, cl_device_type, cl_uint, cl_device_id *, cl_uint *);
-typedef cl_context (__stdcall *PFN_clCreateContext)(const cl_context_properties *, cl_uint, const cl_device_id *, void (__stdcall *)(const char *, const void *, size_t, void *), void *, cl_int *);
-typedef cl_command_queue (__stdcall *PFN_clCreateCommandQueue)(cl_context, cl_device_id, cl_ulong, cl_int *);
-typedef cl_program (__stdcall *PFN_clCreateProgramWithSource)(cl_context, cl_uint, const char **, const size_t *, cl_int *);
-typedef cl_int (__stdcall *PFN_clBuildProgram)(cl_program, cl_uint, const cl_device_id *, const char *, void (__stdcall *)(cl_program, void *), void *);
-typedef cl_kernel (__stdcall *PFN_clCreateKernel)(cl_program, const char *, cl_int *);
-typedef cl_mem (__stdcall *PFN_clCreateBuffer)(cl_context, cl_mem_flags, size_t, void *, cl_int *);
-typedef cl_int (__stdcall *PFN_clSetKernelArg)(cl_kernel, cl_uint, size_t, const void *);
-typedef cl_int (__stdcall *PFN_clEnqueueNDRangeKernel)(cl_command_queue, cl_kernel, cl_uint, const size_t *, const size_t *, const size_t *, cl_uint, const void *, void *);
-typedef cl_int (__stdcall *PFN_clEnqueueReadBuffer)(cl_command_queue, cl_mem, cl_uint, size_t, size_t, void *, cl_uint, const void *, void *);
-typedef cl_int (__stdcall *PFN_clFinish)(cl_command_queue);
-typedef cl_int (__stdcall *PFN_clReleaseMemObject)(cl_mem);
-typedef cl_int (__stdcall *PFN_clReleaseKernel)(cl_kernel);
-typedef cl_int (__stdcall *PFN_clReleaseProgram)(cl_program);
-typedef cl_int (__stdcall *PFN_clReleaseCommandQueue)(cl_command_queue);
-typedef cl_int (__stdcall *PFN_clReleaseContext)(cl_context);
-typedef cl_int (__stdcall *PFN_clGetProgramBuildInfo)(cl_program, cl_device_id, cl_uint, size_t, void *, size_t *);
-typedef cl_int (__stdcall *PFN_clGetDeviceInfo)(cl_device_id, cl_uint, size_t, void *, size_t *);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clGetPlatformIDs)(cl_uint, cl_platform_id *, cl_uint *);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clGetDeviceIDs)(cl_platform_id, cl_device_type, cl_uint, cl_device_id *, cl_uint *);
+typedef cl_context (MCMACRO_CL_CALL *PFN_clCreateContext)(const cl_context_properties *, cl_uint, const cl_device_id *, void (MCMACRO_CL_CALL *)(const char *, const void *, size_t, void *), void *, cl_int *);
+typedef cl_command_queue (MCMACRO_CL_CALL *PFN_clCreateCommandQueue)(cl_context, cl_device_id, cl_ulong, cl_int *);
+typedef cl_program (MCMACRO_CL_CALL *PFN_clCreateProgramWithSource)(cl_context, cl_uint, const char **, const size_t *, cl_int *);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clBuildProgram)(cl_program, cl_uint, const cl_device_id *, const char *, void (MCMACRO_CL_CALL *)(cl_program, void *), void *);
+typedef cl_kernel (MCMACRO_CL_CALL *PFN_clCreateKernel)(cl_program, const char *, cl_int *);
+typedef cl_mem (MCMACRO_CL_CALL *PFN_clCreateBuffer)(cl_context, cl_mem_flags, size_t, void *, cl_int *);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clSetKernelArg)(cl_kernel, cl_uint, size_t, const void *);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clEnqueueNDRangeKernel)(cl_command_queue, cl_kernel, cl_uint, const size_t *, const size_t *, const size_t *, cl_uint, const void *, void *);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clEnqueueReadBuffer)(cl_command_queue, cl_mem, cl_uint, size_t, size_t, void *, cl_uint, const void *, void *);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clEnqueueWriteBuffer)(cl_command_queue, cl_mem, cl_uint, size_t, size_t, const void *, cl_uint, const void *, void *);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clFinish)(cl_command_queue);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clReleaseMemObject)(cl_mem);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clReleaseKernel)(cl_kernel);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clReleaseProgram)(cl_program);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clReleaseCommandQueue)(cl_command_queue);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clReleaseContext)(cl_context);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clGetProgramBuildInfo)(cl_program, cl_device_id, cl_uint, size_t, void *, size_t *);
+typedef cl_int (MCMACRO_CL_CALL *PFN_clGetDeviceInfo)(cl_device_id, cl_uint, size_t, void *, size_t *);
 
 struct OpenCLApi {
-    HMODULE lib = nullptr;
+    OpenCLLibHandle lib = nullptr;
     PFN_clGetPlatformIDs clGetPlatformIDs = nullptr;
     PFN_clGetDeviceIDs clGetDeviceIDs = nullptr;
     PFN_clCreateContext clCreateContext = nullptr;
@@ -519,6 +602,7 @@ struct OpenCLApi {
     PFN_clSetKernelArg clSetKernelArg = nullptr;
     PFN_clEnqueueNDRangeKernel clEnqueueNDRangeKernel = nullptr;
     PFN_clEnqueueReadBuffer clEnqueueReadBuffer = nullptr;
+    PFN_clEnqueueWriteBuffer clEnqueueWriteBuffer = nullptr;
     PFN_clFinish clFinish = nullptr;
     PFN_clReleaseMemObject clReleaseMemObject = nullptr;
     PFN_clReleaseKernel clReleaseKernel = nullptr;
@@ -537,20 +621,46 @@ struct OpenCLState {
     cl_command_queue queue = nullptr;
     cl_program program = nullptr;
     cl_kernel kernel = nullptr;
+    cl_mem skip_buf = nullptr;
+    cl_mem hit_buf = nullptr;
+    cl_mem count_buf = nullptr;
+    cl_mem layout_buf = nullptr;
+    size_t layout_buf_capacity = 0;
+    uint32_t hit_capacity = 4096;
     bool ready = false;
     char device_name[256] = {0};
 };
 
 static void *load_cl_proc(OpenCLApi *api, const char *name) {
+#ifdef _WIN32
     return (void *)GetProcAddress(api->lib, name);
+#else
+    return dlsym(api->lib, name);
+#endif
+}
+
+static void close_cl_lib(OpenCLLibHandle lib) {
+    if (!lib) return;
+#ifdef _WIN32
+    FreeLibrary(lib);
+#else
+    dlclose(lib);
+#endif
 }
 
 static bool load_opencl_api(OpenCLApi *api) {
+#ifdef _WIN32
     api->lib = LoadLibraryA("OpenCL.dll");
+#else
+    api->lib = dlopen("libOpenCL.so.1", RTLD_LAZY);
+    if (!api->lib) {
+        api->lib = dlopen("libOpenCL.so", RTLD_LAZY);
+    }
+#endif
     if (!api->lib) {
         return false;
     }
-#define LOAD_CL(name) do { api->name = (PFN_##name)load_cl_proc(api, #name); if (!api->name) return false; } while (0)
+#define LOAD_CL(name) do { api->name = (PFN_##name)load_cl_proc(api, #name); if (!api->name) { close_cl_lib(api->lib); api->lib = nullptr; return false; } } while (0)
     LOAD_CL(clGetPlatformIDs);
     LOAD_CL(clGetDeviceIDs);
     LOAD_CL(clCreateContext);
@@ -562,6 +672,7 @@ static bool load_opencl_api(OpenCLApi *api) {
     LOAD_CL(clSetKernelArg);
     LOAD_CL(clEnqueueNDRangeKernel);
     LOAD_CL(clEnqueueReadBuffer);
+    LOAD_CL(clEnqueueWriteBuffer);
     LOAD_CL(clFinish);
     LOAD_CL(clReleaseMemObject);
     LOAD_CL(clReleaseKernel);
@@ -641,20 +752,16 @@ ulong decoration_seed(ulong world_seed, int chunk_x, int chunk_z) {
     return ((ulong)origin_x) * a + ((ulong)origin_z) * b ^ world_seed;
 }
 
-void apply_skip(__private ulong *lo, __private ulong *hi, __constant ulong2 *skip) {
+void apply_skip(__private ulong *lo, __private ulong *hi, __constant ulong2 *skip_nibbles) {
     ulong in_lo = *lo;
     ulong in_hi = *hi;
     ulong out_lo = 0;
     ulong out_hi = 0;
-    for (int i = 0; i < 64; i++) {
-        if ((in_lo >> i) & 1UL) {
-            out_lo ^= skip[i].x;
-            out_hi ^= skip[i].y;
-        }
-        if ((in_hi >> i) & 1UL) {
-            out_lo ^= skip[i + 64].x;
-            out_hi ^= skip[i + 64].y;
-        }
+    for (int nib = 0; nib < 16; nib++) {
+        ulong2 a = skip_nibbles[(nib << 4) | (int)((in_lo >> (nib * 4)) & 0xFUL)];
+        ulong2 b = skip_nibbles[((nib + 16) << 4) | (int)((in_hi >> (nib * 4)) & 0xFUL)];
+        out_lo ^= a.x ^ b.x;
+        out_hi ^= a.y ^ b.y;
     }
     *lo = out_lo;
     *hi = out_hi;
@@ -770,6 +877,29 @@ static bool init_opencl(OpenCLState *state, bool verbose) {
         return false;
     }
 
+    state->skip_buf = state->api.clCreateBuffer(
+        state->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+        sizeof(g_pre_eye_skip_nibbles), (void *)g_pre_eye_skip_nibbles, &err);
+    if (err != CL_SUCCESS || !state->skip_buf) {
+        if (verbose) fprintf(stderr, "OpenCL skip buffer creation failed: %d\n", err);
+        return false;
+    }
+    state->hit_buf = state->api.clCreateBuffer(
+        state->context, CL_MEM_WRITE_ONLY,
+        (size_t)state->hit_capacity * sizeof(GpuHit), nullptr, &err);
+    if (err != CL_SUCCESS || !state->hit_buf) {
+        if (verbose) fprintf(stderr, "OpenCL hit buffer creation failed: %d\n", err);
+        return false;
+    }
+    uint32_t zero = 0;
+    state->count_buf = state->api.clCreateBuffer(
+        state->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+        sizeof(uint32_t), &zero, &err);
+    if (err != CL_SUCCESS || !state->count_buf) {
+        if (verbose) fprintf(stderr, "OpenCL count buffer creation failed: %d\n", err);
+        return false;
+    }
+
     state->ready = true;
     if (verbose) {
         fprintf(stderr, "OpenCL GPU backend ready: %s\n", state->device_name[0] ? state->device_name : "unknown device");
@@ -778,17 +908,22 @@ static bool init_opencl(OpenCLState *state, bool verbose) {
 }
 
 static void release_opencl(OpenCLState *state) {
+    if (state->layout_buf) state->api.clReleaseMemObject(state->layout_buf);
+    if (state->count_buf) state->api.clReleaseMemObject(state->count_buf);
+    if (state->hit_buf) state->api.clReleaseMemObject(state->hit_buf);
+    if (state->skip_buf) state->api.clReleaseMemObject(state->skip_buf);
     if (state->kernel) state->api.clReleaseKernel(state->kernel);
     if (state->program) state->api.clReleaseProgram(state->program);
     if (state->queue) state->api.clReleaseCommandQueue(state->queue);
     if (state->context) state->api.clReleaseContext(state->context);
-    if (state->api.lib) FreeLibrary(state->api.lib);
+    if (state->api.lib) close_cl_lib(state->api.lib);
     *state = OpenCLState{};
 }
 
 static bool scan_batch_opencl(OpenCLState *state, const std::vector<CandidateLayout> &layouts, FILE *out, BatchResult *result) {
     result->backend = ScanBackend::OpenCL;
     result->world_seed_tests = (uint64_t)layouts.size() * 65536ULL;
+    result->candidates = 0;
     if (layouts.empty()) {
         return true;
     }
@@ -808,49 +943,69 @@ static bool scan_batch_opencl(OpenCLState *state, const std::vector<CandidateLay
         });
     }
 
-    uint32_t zero = 0;
-    uint32_t hit_capacity = 4096;
-    std::vector<GpuHit> hits(hit_capacity);
-    Xrsr128 skip_pairs[128];
-    for (int i = 0; i < 128; i++) {
-        skip_pairs[i] = g_pre_eye_skip.elem[i];
+    cl_int err = CL_SUCCESS;
+    if (gpu_layouts.size() > state->layout_buf_capacity) {
+        if (state->layout_buf) {
+            state->api.clReleaseMemObject(state->layout_buf);
+            state->layout_buf = nullptr;
+            state->layout_buf_capacity = 0;
+        }
+        size_t new_cap = std::max<size_t>(gpu_layouts.size(), state->layout_buf_capacity * 2);
+        state->layout_buf = state->api.clCreateBuffer(
+            state->context, CL_MEM_READ_ONLY, new_cap * sizeof(GpuLayout), nullptr, &err);
+        if (err != CL_SUCCESS || !state->layout_buf) {
+            return false;
+        }
+        state->layout_buf_capacity = new_cap;
     }
 
-    cl_int err = 0;
-    cl_mem layout_buf = state->api.clCreateBuffer(state->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, gpu_layouts.size() * sizeof(GpuLayout), gpu_layouts.data(), &err);
+    err = state->api.clEnqueueWriteBuffer(
+        state->queue, state->layout_buf, CL_TRUE, 0,
+        gpu_layouts.size() * sizeof(GpuLayout), gpu_layouts.data(), 0, nullptr, nullptr);
     if (err != CL_SUCCESS) return false;
-    cl_mem skip_buf = state->api.clCreateBuffer(state->context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof(skip_pairs), skip_pairs, &err);
-    if (err != CL_SUCCESS) return false;
-    cl_mem hit_buf = state->api.clCreateBuffer(state->context, CL_MEM_WRITE_ONLY, hits.size() * sizeof(GpuHit), nullptr, &err);
-    if (err != CL_SUCCESS) return false;
-    cl_mem count_buf = state->api.clCreateBuffer(state->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(uint32_t), &zero, &err);
+
+    uint32_t zero = 0;
+    err = state->api.clEnqueueWriteBuffer(
+        state->queue, state->count_buf, CL_TRUE, 0,
+        sizeof(uint32_t), &zero, 0, nullptr, nullptr);
     if (err != CL_SUCCESS) return false;
 
     uint32_t layout_count = (uint32_t)gpu_layouts.size();
-    state->api.clSetKernelArg(state->kernel, 0, sizeof(layout_buf), &layout_buf);
-    state->api.clSetKernelArg(state->kernel, 1, sizeof(layout_count), &layout_count);
-    state->api.clSetKernelArg(state->kernel, 2, sizeof(skip_buf), &skip_buf);
-    state->api.clSetKernelArg(state->kernel, 3, sizeof(hit_buf), &hit_buf);
-    state->api.clSetKernelArg(state->kernel, 4, sizeof(count_buf), &count_buf);
-    state->api.clSetKernelArg(state->kernel, 5, sizeof(hit_capacity), &hit_capacity);
+    uint32_t hit_capacity = state->hit_capacity;
+    if (state->api.clSetKernelArg(state->kernel, 0, sizeof(state->layout_buf), &state->layout_buf) != CL_SUCCESS) return false;
+    if (state->api.clSetKernelArg(state->kernel, 1, sizeof(layout_count), &layout_count) != CL_SUCCESS) return false;
+    if (state->api.clSetKernelArg(state->kernel, 2, sizeof(state->skip_buf), &state->skip_buf) != CL_SUCCESS) return false;
+    if (state->api.clSetKernelArg(state->kernel, 3, sizeof(state->hit_buf), &state->hit_buf) != CL_SUCCESS) return false;
+    if (state->api.clSetKernelArg(state->kernel, 4, sizeof(state->count_buf), &state->count_buf) != CL_SUCCESS) return false;
+    if (state->api.clSetKernelArg(state->kernel, 5, sizeof(hit_capacity), &hit_capacity) != CL_SUCCESS) return false;
 
     size_t global = gpu_layouts.size() * 65536ULL;
     size_t local = 256;
     size_t rounded = ((global + local - 1) / local) * local;
     err = state->api.clEnqueueNDRangeKernel(state->queue, state->kernel, 1, nullptr, &rounded, &local, 0, nullptr, nullptr);
-    if (err != CL_SUCCESS) {
+    if (err != CL_SUCCESS) return false;
+
+    err = state->api.clFinish(state->queue);
+    if (err != CL_SUCCESS) return false;
+
+    uint32_t hit_count = 0;
+    err = state->api.clEnqueueReadBuffer(state->queue, state->count_buf, CL_TRUE, 0, sizeof(hit_count), &hit_count, 0, nullptr, nullptr);
+    if (err != CL_SUCCESS) return false;
+
+    if (hit_count > hit_capacity) {
+        fprintf(stderr, "OpenCL hit buffer overflow (%" PRIu32 " > %" PRIu32 "); re-running batch on CPU without duplicate writes.\n",
+                hit_count, hit_capacity);
         return false;
     }
-    state->api.clFinish(state->queue);
-    uint32_t hit_count = 0;
-    state->api.clEnqueueReadBuffer(state->queue, count_buf, CL_TRUE, 0, sizeof(hit_count), &hit_count, 0, nullptr, nullptr);
-    uint32_t hits_to_read = std::min<uint32_t>(hit_count, hit_capacity);
-    if (hits_to_read > 0) {
-        state->api.clEnqueueReadBuffer(state->queue, hit_buf, CL_TRUE, 0, hits_to_read * sizeof(GpuHit), hits.data(), 0, nullptr, nullptr);
+
+    std::vector<GpuHit> hits(hit_count);
+    if (hit_count > 0) {
+        err = state->api.clEnqueueReadBuffer(state->queue, state->hit_buf, CL_TRUE, 0, (size_t)hit_count * sizeof(GpuHit), hits.data(), 0, nullptr, nullptr);
+        if (err != CL_SUCCESS) return false;
     }
 
     result->candidates = hit_count;
-    for (uint32_t i = 0; i < hits_to_read; i++) {
+    for (uint32_t i = 0; i < hit_count; i++) {
         const GpuHit &hit = hits[i];
         fprintf(out,
             "{\"kind\":\"mcmacro_12_eye_prefilter_seed\","
@@ -866,24 +1021,63 @@ static bool scan_batch_opencl(OpenCLState *state, const std::vector<CandidateLay
             g_pre_eye_rolls);
     }
     fflush(out);
-
-    state->api.clReleaseMemObject(layout_buf);
-    state->api.clReleaseMemObject(skip_buf);
-    state->api.clReleaseMemObject(hit_buf);
-    state->api.clReleaseMemObject(count_buf);
-    return hit_count < hit_capacity;
+    return true;
 }
-#endif
 
-static void scan_batch_cpu(const std::vector<CandidateLayout> &layouts, FILE *out, BatchResult *result) {
+static void scan_batch_cpu(const std::vector<CandidateLayout> &layouts, uint32_t threads, FILE *out, BatchResult *result) {
     result->backend = ScanBackend::CPU;
     result->world_seed_tests = (uint64_t)layouts.size() * 65536ULL;
-    for (const CandidateLayout &layout : layouts) {
-        for (uint32_t hi = 0; hi < 65536; hi++) {
-            uint64_t world_seed = ((uint64_t)hi << 48) | layout.structure_seed;
-            if (!has_12_eyes(world_seed, layout.portal_chunk_x, layout.portal_chunk_z)) {
-                continue;
+    result->candidates = 0;
+    if (layouts.empty()) {
+        return;
+    }
+
+    uint32_t workers = threads > 1 ? threads : 1;
+    if (workers > layouts.size()) {
+        workers = (uint32_t)layouts.size();
+    }
+
+    std::vector<std::vector<GpuHit>> worker_hits(workers);
+    auto run_worker = [&](uint32_t worker_id) {
+        size_t begin_idx = (layouts.size() * worker_id) / workers;
+        size_t end_idx = (layouts.size() * (worker_id + 1)) / workers;
+        auto &local_hits = worker_hits[worker_id];
+        for (size_t idx = begin_idx; idx < end_idx; idx++) {
+            const CandidateLayout &layout = layouts[idx];
+            for (uint32_t hi = 0; hi < 65536; hi++) {
+                uint64_t world_seed = ((uint64_t)hi << 48) | layout.structure_seed;
+                if (!has_12_eyes(world_seed, layout.portal_chunk_x, layout.portal_chunk_z)) {
+                    continue;
+                }
+                local_hits.push_back(GpuHit{
+                    world_seed,
+                    layout.structure_seed,
+                    hi,
+                    (int32_t)layout.stronghold_index,
+                    (int32_t)layout.start_chunk_x,
+                    (int32_t)layout.start_chunk_z,
+                    (int32_t)layout.portal_chunk_x,
+                    (int32_t)layout.portal_chunk_z
+                });
             }
+        }
+    };
+
+    if (workers == 1) {
+        run_worker(0);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(workers);
+        for (uint32_t t = 0; t < workers; t++) {
+            pool.emplace_back(run_worker, t);
+        }
+        for (uint32_t t = 0; t < workers; t++) {
+            pool[t].join();
+        }
+    }
+
+    for (const auto &local_hits : worker_hits) {
+        for (const GpuHit &hit : local_hits) {
             fprintf(out,
                 "{\"kind\":\"mcmacro_12_eye_prefilter_seed\","
                 "\"seed\":%" PRId64 ",\"structure_seed\":%" PRIu64 ","
@@ -893,20 +1087,21 @@ static void scan_batch_cpu(const std::vector<CandidateLayout> &layouts, FILE *ou
                 "\"pre_eye_rng_rolls\":%d,"
                 "\"mode\":\"site_style_stronghold_cpu\","
                 "\"verification\":\"requires_direct_vanilla_structure_replay\"}\n",
-                (int64_t)world_seed, layout.structure_seed, hi, (int)layout.stronghold_index,
-                (int)layout.start_chunk_x, (int)layout.start_chunk_z,
-                (int)layout.portal_chunk_x, (int)layout.portal_chunk_z,
+                (int64_t)hit.world_seed, hit.structure_seed, hit.world_seed_high16, hit.stronghold_index,
+                hit.start_chunk_x, hit.start_chunk_z, hit.portal_chunk_x, hit.portal_chunk_z,
                 g_pre_eye_rolls);
-            fflush(out);
             result->candidates++;
         }
+    }
+    if (result->candidates > 0) {
+        fflush(out);
     }
 }
 
 
 static void usage() {
     puts("Usage: portal_scan_site.exe --count N [--start-structure-seed N]");
-    puts("       [--batch N] [--strongholds N] [--gpu auto|opencl|cpu]");
+    puts("       [--batch N] [--strongholds N] [--threads N] [--gpu auto|opencl|cpu]");
     puts("       [--out FILE] [--state FILE] [--progress N]");
     puts("       [--max-seconds S] [--stop-candidates N] [--debug-world-seed N] [--reset]");
     puts("");
@@ -963,6 +1158,8 @@ static int parse_options(int argc, char **argv, Options *opt) {
             opt->batch = std::max(1U, parse_u32(argv[++i]));
         } else if (!strcmp(arg, "--strongholds") && i + 1 < argc) {
             opt->strongholds = std::max(1U, std::min(128U, parse_u32(argv[++i])));
+        } else if (!strcmp(arg, "--threads") && i + 1 < argc) {
+            opt->threads = std::max(1U, parse_u32(argv[++i]));
         } else if (!strcmp(arg, "--gpu") && i + 1 < argc) {
             opt->gpu_mode = argv[++i];
         } else if (!strcmp(arg, "--out") && i + 1 < argc) {
@@ -1006,6 +1203,12 @@ int main(int argc, char **argv) {
 
     g_pre_eye_rolls = portal_room_pre_eye_roll_count();
     matrix_skip(&g_pre_eye_skip, g_pre_eye_rolls);
+    build_skip_nibble_table(&g_pre_eye_skip, g_pre_eye_skip_nibbles);
+
+    if (opt.threads == 0) {
+        uint32_t hw = std::thread::hardware_concurrency();
+        opt.threads = hw > 0 ? hw : 1;
+    }
 
     if (opt.debug_world_seed_set) {
         debug_world_seed(opt.debug_world_seed, opt.superflat);
@@ -1015,24 +1218,19 @@ int main(int argc, char **argv) {
     bool want_opencl = strcmp(opt.gpu_mode, "cpu") != 0;
     bool require_opencl = strcmp(opt.gpu_mode, "opencl") == 0;
     bool use_opencl = false;
-#ifdef _WIN32
     OpenCLState opencl;
     if (want_opencl) {
         use_opencl = init_opencl(&opencl, true);
-        if (!use_opencl && require_opencl) {
-            fprintf(stderr, "OpenCL was requested but could not be initialized.\n");
-            return 1;
-        }
         if (!use_opencl) {
-            fprintf(stderr, "Falling back to CPU scanner.\n");
+            release_opencl(&opencl);
+            if (require_opencl) {
+                fprintf(stderr, "OpenCL was requested but could not be initialized.\n");
+                return 1;
+            }
+            fprintf(stderr, "Falling back to CPU scanner (%u thread%s).\n",
+                    opt.threads, opt.threads == 1 ? "" : "s");
         }
     }
-#else
-    if (require_opencl) {
-        fprintf(stderr, "OpenCL backend is currently implemented for Windows builds only.\n");
-        return 1;
-    }
-#endif
 
     FILE *out = fopen(opt.out_path, opt.reset ? "wb" : "ab");
     if (!out) {
@@ -1071,25 +1269,22 @@ int main(int argc, char **argv) {
         uint64_t step64 = std::min<uint64_t>(opt.batch, opt.count - scanned);
         uint64_t start = opt.start_structure_seed + scanned;
         uint64_t end = start + step64;
-        generate_layouts_for_range(start, end, opt.strongholds, opt.superflat, &layouts);
+        generate_layouts_for_range(start, end, opt.strongholds, opt.superflat, opt.threads, &layouts);
         uint32_t layout_count = (uint32_t)layouts.size();
 
         layouts_total += layout_count;
 
         BatchResult batch_result;
-#ifdef _WIN32
         if (use_opencl) {
             if (scan_batch_opencl(&opencl, layouts, out, &batch_result)) {
                 gpu_batches++;
             } else {
                 fprintf(stderr, "OpenCL batch failed; falling back to CPU for this batch.\n");
-                scan_batch_cpu(layouts, out, &batch_result);
+                scan_batch_cpu(layouts, opt.threads, out, &batch_result);
                 cpu_batches++;
             }
-        } else
-#endif
-        {
-            scan_batch_cpu(layouts, out, &batch_result);
+        } else {
+            scan_batch_cpu(layouts, opt.threads, out, &batch_result);
             cpu_batches++;
         }
         world_seed_tests += batch_result.world_seed_tests;
@@ -1137,11 +1332,9 @@ int main(int argc, char **argv) {
         layouts_total, world_seed_tests, candidates, elapsed);
     fclose(out);
 
-#ifdef _WIN32
     if (use_opencl) {
         release_opencl(&opencl);
     }
-#endif
 
     printf("site-style prefilter complete: %" PRIu64 " / %" PRIu64 " structure seeds, %" PRIu64
            " layouts, %" PRIu64 " world-seed tests, %" PRIu64 " candidates, %.3fs, stop reason %s\n",

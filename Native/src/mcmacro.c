@@ -1,3 +1,8 @@
+#if defined(__MINGW32__) || defined(__MINGW64__)
+#ifndef __USE_MINGW_ANSI_STDIO
+#define __USE_MINGW_ANSI_STDIO 1
+#endif
+#endif
 #include <errno.h>
 #include <float.h>
 #include <inttypes.h>
@@ -2424,15 +2429,60 @@ static long double sample_exp(Rng *rng, long double rate)
 
 static uint64_t sample_geometric_rare(Rng *rng, long double p)
 {
+    if (p <= 0.0L) {
+        return UINT64_MAX;
+    }
+    if (p >= 1.0L) {
+        return 1;
+    }
     long double u = rng_unit(rng);
-    long double n = ceill(-logl(u) / p);
+    long double denom = log1pl(-p);
+    if (denom >= 0.0L) {
+        return UINT64_MAX;
+    }
+    long double n = ceill(logl(u) / denom);
     if (n < 1.0L) {
         n = 1.0L;
     }
-    if (n > (long double)UINT64_MAX) {
+    if (n >= 18446744073709551616.0L) {
         return UINT64_MAX;
     }
     return (uint64_t)n;
+}
+
+static long double sample_gamma_int(Rng *rng, uint64_t shape, long double scale)
+{
+    if (shape == 0 || scale <= 0.0L) {
+        return 0.0L;
+    }
+    if (shape <= 16) {
+        long double sum = 0.0L;
+        for (uint64_t i = 0; i < shape; ++i) {
+            sum += -logl(rng_unit(rng));
+        }
+        return sum * scale;
+    }
+    long double alpha = (long double)shape;
+    long double d = alpha - (1.0L / 3.0L);
+    long double c = 1.0L / sqrtl(9.0L * d);
+    for (;;) {
+        long double u1 = rng_unit(rng);
+        long double u2 = rng_unit(rng);
+        long double z = sqrtl(-2.0L * logl(u1)) * cosl(6.283185307179586476925286766559L * u2);
+        long double v = 1.0L + c * z;
+        if (v <= 0.0L) {
+            continue;
+        }
+        v = v * v * v;
+        long double u = rng_unit(rng);
+        long double z2 = z * z;
+        if (u < 1.0L - 0.0331L * z2 * z2) {
+            return d * v * scale;
+        }
+        if (logl(u) < 0.5L * z2 + d * (1.0L - v + logl(v))) {
+            return d * v * scale;
+        }
+    }
 }
 
 static void *xrealloc(void *ptr, size_t size)
@@ -4134,7 +4184,17 @@ typedef struct {
     int manifest_outpost_y[MAX_MANIFEST_STRUCTURE_SOURCES];
     int manifest_outpost_z[MAX_MANIFEST_STRUCTURE_SOURCES];
     int manifest_outpost_count;
+    struct {
+        int *nodes;
+        long double *prefix_weights;
+        int count;
+        long double total_weight;
+        int best_stronghold_node;
+    } far_returns[MACRO_FAR_NODE_COUNT];
 } MacroBiomeGraph;
+
+static int macro_choose_edge(Sim *sim, const MacroBiomeGraph *graph, const MacroBiomeNode *node);
+static bool macro_node_on_far_side(const MacroBiomeGraph *macro, int node_id, int far_node);
 
 static void ledger_add_major_event(Sim *sim, const MacroBiomeGraph *macro,
                                    const char *name, const char *label,
@@ -4720,10 +4780,67 @@ static void macro_generate_graph(MacroBiomeGraph *g, const SimConfig *cfg, uint6
         }
         g->far_node_area_blocks = macro_far_node_area_blocks_for_graph(cfg, g);
     }
+
+    for (int f = 0; f < MACRO_FAR_NODE_COUNT; ++f) {
+        int far_node = MACRO_LOCAL_BIOME_COUNT + f;
+        int count = 0;
+        for (int i = 0; i < MACRO_LOCAL_BIOME_COUNT; ++i) {
+            if (macro_node_is_active(g, i) && macro_node_on_far_side(g, i, far_node)) {
+                count++;
+            }
+        }
+        g->far_returns[f].nodes = NULL;
+        g->far_returns[f].prefix_weights = NULL;
+        g->far_returns[f].count = count;
+        g->far_returns[f].total_weight = 0.0L;
+        g->far_returns[f].best_stronghold_node = -1;
+        if (count == 0) {
+            continue;
+        }
+        g->far_returns[f].nodes = (int *)malloc((size_t)count * sizeof(int));
+        g->far_returns[f].prefix_weights = (long double *)malloc((size_t)count * sizeof(long double));
+        if (!g->far_returns[f].nodes || !g->far_returns[f].prefix_weights) {
+            fprintf(stderr, "out of memory while building far-return table\n");
+            exit(2);
+        }
+        int pos = 0;
+        long double accum = 0.0L;
+        double best_dist = DBL_MAX;
+        int best_node = -1;
+        for (int i = 0; i < MACRO_LOCAL_BIOME_COUNT; ++i) {
+            if (!macro_node_is_active(g, i) || !macro_node_on_far_side(g, i, far_node)) {
+                continue;
+            }
+            accum += (long double)macro_node_span_blocks(g, i);
+            g->far_returns[f].nodes[pos] = i;
+            g->far_returns[f].prefix_weights[pos] = accum;
+            pos++;
+            if (g->stronghold_node >= 0) {
+                double dx = (double)g->nodes[i].x - (double)g->nodes[g->stronghold_node].x;
+                double dz = (double)g->nodes[i].z - (double)g->nodes[g->stronghold_node].z;
+                double d = sqrt(dx * dx + dz * dz);
+                if (d < best_dist) {
+                    best_dist = d;
+                    best_node = i;
+                }
+            }
+        }
+        g->far_returns[f].total_weight = accum;
+        g->far_returns[f].best_stronghold_node = best_node;
+    }
 }
 
 static void macro_free_graph(MacroBiomeGraph *g)
 {
+    for (int f = 0; f < MACRO_FAR_NODE_COUNT; ++f) {
+        free(g->far_returns[f].nodes);
+        free(g->far_returns[f].prefix_weights);
+        g->far_returns[f].nodes = NULL;
+        g->far_returns[f].prefix_weights = NULL;
+        g->far_returns[f].count = 0;
+        g->far_returns[f].total_weight = 0.0L;
+        g->far_returns[f].best_stronghold_node = -1;
+    }
     free(g->nodes);
     g->nodes = NULL;
 }
@@ -5440,13 +5557,68 @@ static void write_macro_world_svg(const Sim *sim, const MacroBiomeGraph *graph,
     printf("world SVG written:          %s\n", sim->cfg.world_svg_path);
 }
 
-static uint64_t macro_loose_tnt_total(const uint32_t *loose_tnt)
+typedef struct {
+    uint32_t counts[MACRO_BIOME_COUNT];
+    uint64_t bit[MACRO_BIOME_COUNT + 1];
+    uint64_t total;
+} MacroNodePool;
+
+static MacroNodePool *macro_pool_create(void)
 {
-    uint64_t total = 0;
-    for (int i = 0; i < MACRO_BIOME_COUNT; ++i) {
-        total += loose_tnt[i];
+    MacroNodePool *pool = (MacroNodePool *)calloc(1, sizeof(*pool));
+    if (!pool) {
+        fprintf(stderr, "out of memory while allocating macro node pool\n");
+        exit(2);
     }
-    return total;
+    return pool;
+}
+
+static void macro_pool_free(MacroNodePool *pool)
+{
+    free(pool);
+}
+
+static inline uint64_t macro_pool_total(const MacroNodePool *pool)
+{
+    return pool ? pool->total : 0;
+}
+
+static inline uint32_t macro_pool_get(const MacroNodePool *pool, int node)
+{
+    if (!pool || node < 0 || node >= MACRO_BIOME_COUNT) {
+        return 0;
+    }
+    return pool->counts[node];
+}
+
+static inline void macro_pool_add(MacroNodePool *pool, int node, uint32_t delta)
+{
+    if (!pool || delta == 0 || node < 0 || node >= MACRO_BIOME_COUNT) {
+        return;
+    }
+    pool->counts[node] += delta;
+    pool->total += delta;
+    for (int idx = node + 1; idx <= MACRO_BIOME_COUNT; idx += idx & -idx) {
+        pool->bit[idx] += delta;
+    }
+}
+
+static inline void macro_pool_sub(MacroNodePool *pool, int node, uint32_t delta)
+{
+    if (!pool || delta == 0 || node < 0 || node >= MACRO_BIOME_COUNT) {
+        return;
+    }
+    if (delta > pool->counts[node]) {
+        delta = pool->counts[node];
+    }
+    if (delta == 0) {
+        return;
+    }
+    pool->counts[node] -= delta;
+    pool->total -= delta;
+    for (int idx = node + 1; idx <= MACRO_BIOME_COUNT; idx += idx & -idx) {
+        pool->bit[idx] -= delta;
+    }
 }
 
 static double hybrid_wait_for_tnt_pickup_competition(Sim *sim,
@@ -5474,7 +5646,7 @@ static double hybrid_wait_for_tnt_pickup_competition(Sim *sim,
     stats->tnt_pickup_competition_samples++;
     stats->compressed_non_tnt_pickups += (long double)(attempts - 1);
     stats->tnt_pickup_mean_wait_years += ordinary_pickup_interval_years / p;
-    double wait_years = (double)sample_exp(&sim->rng, p / ordinary_pickup_interval_years);
+    double wait_years = (double)sample_gamma_int(&sim->rng, attempts, (long double)ordinary_pickup_interval_years);
     stats->tnt_pickup_wait_years += (long double)wait_years;
     return wait_years;
 }
@@ -5504,7 +5676,7 @@ static double hybrid_wait_for_pumpkin_pickup_competition(Sim *sim,
     stats->pumpkin_pickup_competition_samples++;
     stats->compressed_non_pumpkin_pickups += (long double)(attempts - 1);
     stats->pumpkin_pickup_mean_wait_years += ordinary_pickup_interval_years / p;
-    double wait_years = (double)sample_exp(&sim->rng, p / ordinary_pickup_interval_years);
+    double wait_years = (double)sample_gamma_int(&sim->rng, attempts, (long double)ordinary_pickup_interval_years);
     stats->pumpkin_pickup_wait_years += (long double)wait_years;
     return wait_years;
 }
@@ -5531,9 +5703,9 @@ static double hybrid_wait_for_pumpkin_pickup_calibrated(Sim *sim, const MacroBio
                                                       (double)c.ordinary_pickup_interval_years);
 }
 
-static int macro_pick_loose_tnt_node(Sim *sim, const uint32_t *loose_tnt)
+static int macro_pool_pick(Sim *sim, const MacroNodePool *pool)
 {
-    uint64_t total = macro_loose_tnt_total(loose_tnt);
+    uint64_t total = macro_pool_total(pool);
     if (total == 0) {
         return -1;
     }
@@ -5541,23 +5713,26 @@ static int macro_pick_loose_tnt_node(Sim *sim, const uint32_t *loose_tnt)
     if (pick >= total) {
         pick = total - 1;
     }
-    for (int i = 0; i < MACRO_BIOME_COUNT; ++i) {
-        if (pick < loose_tnt[i]) {
-            return i;
+    int pos = 0;
+    for (int bit_mask = 1 << 15; bit_mask > 0; bit_mask >>= 1) {
+        int next = pos + bit_mask;
+        if (next <= MACRO_BIOME_COUNT && pool->bit[next] <= pick) {
+            pick -= pool->bit[next];
+            pos = next;
         }
-        pick -= loose_tnt[i];
     }
-    return MACRO_BIOME_COUNT - 1;
+    return pos < MACRO_BIOME_COUNT ? pos : (MACRO_BIOME_COUNT - 1);
 }
 
 static void macro_consume_loose_tnt_at_node(Sim *sim, const MacroBiomeGraph *macro, HybridTntStats *stats,
-                                            uint32_t *loose_tnt, uint32_t *current_staged_tnt,
+                                            MacroNodePool *loose_tnt, uint32_t *current_staged_tnt,
                                             int node, uint32_t max_use)
 {
-    if (node < 0 || node >= MACRO_BIOME_COUNT || loose_tnt[node] == 0) {
+    uint32_t at_node = macro_pool_get(loose_tnt, node);
+    if (at_node == 0) {
         return;
     }
-    uint32_t used = loose_tnt[node] < max_use ? loose_tnt[node] : max_use;
+    uint32_t used = at_node < max_use ? at_node : max_use;
     if (used == 0) {
         used = 1;
     }
@@ -5566,7 +5741,7 @@ static void macro_consume_loose_tnt_at_node(Sim *sim, const MacroBiomeGraph *mac
     }
     uint32_t staged_used = 0;
     if (node == macro->stronghold_node && current_staged_tnt && *current_staged_tnt > 0) {
-        uint32_t before = loose_tnt[node];
+        uint32_t before = at_node;
         for (uint32_t i = 0; i < used && *current_staged_tnt > 0 && before > 0; ++i) {
             long double staged_share = (long double)(*current_staged_tnt) / (long double)before;
             if (rng_unit(&sim->rng) < staged_share) {
@@ -5580,15 +5755,15 @@ static void macro_consume_loose_tnt_at_node(Sim *sim, const MacroBiomeGraph *mac
             stats->current_staged_tnt = *current_staged_tnt;
         }
     }
-    loose_tnt[node] -= used;
+    macro_pool_sub(loose_tnt, node, used);
     stats->loose_tnt_triggered += used;
     stats->loose_tnt_destroyed += used;
 }
 
 static void macro_maybe_trigger_rogue_fire(Sim *sim, const MacroBiomeGraph *macro, HybridTntStats *stats,
-                                           uint32_t *loose_tnt, uint32_t *current_staged_tnt)
+                                           MacroNodePool *loose_tnt, uint32_t *current_staged_tnt)
 {
-    uint64_t total = macro_loose_tnt_total(loose_tnt);
+    uint64_t total = macro_pool_total(loose_tnt);
     if (total == 0) {
         return;
     }
@@ -5599,7 +5774,7 @@ static void macro_maybe_trigger_rogue_fire(Sim *sim, const MacroBiomeGraph *macr
     if (rng_unit(&sim->rng) >= p) {
         return;
     }
-    int node = macro_pick_loose_tnt_node(sim, loose_tnt);
+    int node = macro_pool_pick(sim, loose_tnt);
     if (node < 0) {
         return;
     }
@@ -5608,12 +5783,12 @@ static void macro_maybe_trigger_rogue_fire(Sim *sim, const MacroBiomeGraph *macr
 }
 
 static void macro_tick_regional_snow_golems(Sim *sim, const MacroBiomeGraph *macro, HybridTntStats *stats,
-                                            uint32_t *regional_golems, uint32_t *loose_tnt,
+                                            MacroNodePool *regional_golems, MacroNodePool *loose_tnt,
                                             uint32_t *current_staged_tnt, uint32_t *current_stronghold_golems)
 {
     macro_maybe_trigger_rogue_fire(sim, macro, stats, loose_tnt, current_staged_tnt);
 
-    uint64_t total_golems = macro_loose_tnt_total(regional_golems);
+    uint64_t total_golems = macro_pool_total(regional_golems);
     if (total_golems == 0) {
         return;
     }
@@ -5626,8 +5801,9 @@ static void macro_tick_regional_snow_golems(Sim *sim, const MacroBiomeGraph *mac
         return;
     }
 
-    int node = macro_pick_loose_tnt_node(sim, regional_golems);
-    if (node < 0 || regional_golems[node] == 0) {
+    int node = macro_pool_pick(sim, regional_golems);
+    uint32_t golems_here = macro_pool_get(regional_golems, node);
+    if (node < 0 || golems_here == 0) {
         return;
     }
 
@@ -5648,7 +5824,7 @@ static void macro_tick_regional_snow_golems(Sim *sim, const MacroBiomeGraph *mac
             stats->regional_golem_flame_arrow_checks++;
         }
 
-        if (loose_tnt[node] > 0) {
+        if (macro_pool_get(loose_tnt, node) > 0) {
             long double trigger_p = creeper_case ? 0.045L : 0.0025L;
             if (rng_unit(&sim->rng) < trigger_p) {
                 macro_consume_loose_tnt_at_node(sim, macro, stats, loose_tnt, current_staged_tnt, node,
@@ -5666,10 +5842,10 @@ static void macro_tick_regional_snow_golems(Sim *sim, const MacroBiomeGraph *mac
                                                                creeper_case ? 0.95L : 0.78L,
                                                                creeper_case);
         if (rng_unit(&sim->rng) < death_p) {
-            (void)replay_take_regional_golem_pumpkin(sim, node, regional_golems[node], NULL);
-            regional_golems[node]--;
+            (void)replay_take_regional_golem_pumpkin(sim, node, golems_here, NULL);
+            macro_pool_sub(regional_golems, node, 1);
             stats->regional_golems_killed++;
-            stats->regional_golems_alive = macro_loose_tnt_total(regional_golems);
+            stats->regional_golems_alive = macro_pool_total(regional_golems);
         }
         return;
     }
@@ -5681,9 +5857,9 @@ static void macro_tick_regional_snow_golems(Sim *sim, const MacroBiomeGraph *mac
         }
         int dest = biome->edges[edge_idx].to;
         ReplayGolemPumpkin moved_pumpkin;
-        bool moved_has_pumpkin = replay_take_regional_golem_pumpkin(sim, node, regional_golems[node],
+        bool moved_has_pumpkin = replay_take_regional_golem_pumpkin(sim, node, golems_here,
                                                                     &moved_pumpkin);
-        regional_golems[node]--;
+        macro_pool_sub(regional_golems, node, 1);
         if (dest == macro->stronghold_node) {
             (*current_stronghold_golems)++;
             if (moved_has_pumpkin) {
@@ -5692,22 +5868,22 @@ static void macro_tick_regional_snow_golems(Sim *sim, const MacroBiomeGraph *mac
             stats->stronghold_golems_created++;
             stats->current_stronghold_golems = *current_stronghold_golems;
         } else {
-            regional_golems[dest]++;
+            macro_pool_add(regional_golems, dest, 1);
             if (moved_has_pumpkin) {
                 replay_store_regional_golem_pumpkin(sim, dest, 0, &moved_pumpkin);
             }
         }
         stats->regional_golem_moves++;
-        stats->regional_golems_alive = macro_loose_tnt_total(regional_golems);
+        stats->regional_golems_alive = macro_pool_total(regional_golems);
     }
 }
 
 static void macro_advance_regional_snow_golems_during_end(
     Sim *sim, const MacroBiomeGraph *macro, HybridTntStats *stats,
-    uint32_t *regional_golems, uint32_t *loose_tnt,
+    MacroNodePool *regional_golems, MacroNodePool *loose_tnt,
     uint32_t *current_staged_tnt, uint32_t *current_stronghold_golems)
 {
-    uint64_t total = macro_loose_tnt_total(regional_golems);
+    uint64_t total = macro_pool_total(regional_golems);
     int event_budget = 1 + (int)(total / 32U);
     if (event_budget > 64) {
         event_budget = 64;
@@ -5731,7 +5907,7 @@ static void compact_carrier_window(HybridTntStats *stats, uint64_t *carrier_id, 
 
 static void stronghold_maybe_creeper_or_tnt_blast(Sim *sim, const MacroBiomeGraph *macro,
                                                   HybridTntStats *tstats, HybridRouteStats *route,
-                                                  uint32_t *loose_tnt, uint32_t *current_staged_tnt,
+                                                  MacroNodePool *loose_tnt, uint32_t *current_staged_tnt,
                                                   uint32_t *current_stronghold_golems,
                                                   double current_year)
 {
@@ -5783,11 +5959,12 @@ static void stronghold_maybe_creeper_or_tnt_blast(Sim *sim, const MacroBiomeGrap
             tnt_chained = true;
             int max_use = *current_staged_tnt < 5 ? (int)*current_staged_tnt : 5;
             used_tnt = rng_range(&sim->rng, 1, max_use);
-            if ((uint32_t)used_tnt > loose_tnt[macro->stronghold_node]) {
-                used_tnt = (int)loose_tnt[macro->stronghold_node];
+            uint32_t sh_loose = macro_pool_get(loose_tnt, macro->stronghold_node);
+            if ((uint32_t)used_tnt > sh_loose) {
+                used_tnt = (int)sh_loose;
             }
             if (used_tnt > 0) {
-                loose_tnt[macro->stronghold_node] -= (uint32_t)used_tnt;
+                macro_pool_sub(loose_tnt, macro->stronghold_node, (uint32_t)used_tnt);
                 *current_staged_tnt -= (uint32_t)used_tnt;
                 tstats->current_staged_tnt = *current_staged_tnt;
                 route->tnt_consumed += (uint64_t)used_tnt;
@@ -7986,29 +8163,25 @@ static bool macro_node_on_far_side(const MacroBiomeGraph *macro, int node_id, in
 
 static int macro_choose_far_return_node(Sim *sim, const MacroBiomeGraph *macro, int far_node)
 {
-    int chosen = -1;
-    int best = -1;
-    double best_distance = DBL_MAX;
-    long double total = 0.0L;
-    for (int i = 0; i < MACRO_LOCAL_BIOME_COUNT; ++i) {
-        if (!macro_node_is_active(macro, i) || !macro_node_on_far_side(macro, i, far_node)) {
-            continue;
+    int far_idx = macro_far_index(far_node);
+    if (far_idx >= 0 && far_idx < MACRO_FAR_NODE_COUNT && macro->far_returns[far_idx].count > 0) {
+        if (sim->cfg.rng_help >= 100 && macro->far_returns[far_idx].best_stronghold_node >= 0) {
+            return macro->far_returns[far_idx].best_stronghold_node;
         }
-        if (sim->cfg.rng_help >= 100 && macro->stronghold_node >= 0) {
-            double d = macro_node_distance(macro, i, macro->stronghold_node);
-            if (d < best_distance) {
-                best_distance = d;
-                best = i;
+        int count = macro->far_returns[far_idx].count;
+        long double target = rng_unit(&sim->rng) * macro->far_returns[far_idx].total_weight;
+        int lo = 0;
+        int hi = count - 1;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (macro->far_returns[far_idx].prefix_weights[mid] < target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
-        long double weight = (long double)macro_node_span_blocks(macro, i);
-        total += weight;
-        if (rng_unit(&sim->rng) * total <= weight) {
-            chosen = i;
-        }
+        return macro->far_returns[far_idx].nodes[lo];
     }
-    if (best >= 0) return best;
-    if (chosen >= 0) return chosen;
     return macro->stronghold_node >= 0 ? macro->stronghold_node : 0;
 }
 
@@ -8080,7 +8253,7 @@ static bool hybrid_try_snowfield_placement(Sim *sim, HybridAgent *agent, HybridS
 }
 
 static bool hybrid_try_tnt_staging_placement(Sim *sim, HybridAgent *agent, HybridTntStats *stats,
-                                             LocalGrid *staging, uint32_t *loose_tnt,
+                                             LocalGrid *staging, MacroNodePool *loose_tnt,
                                              uint32_t *current_staged_tnt)
 {
     stats->staging_place_attempts++;
@@ -8093,7 +8266,7 @@ static bool hybrid_try_tnt_staging_placement(Sim *sim, HybridAgent *agent, Hybri
     if (useful) {
         stats->useful_staging_placements++;
         stats->tnt_staged++;
-        loose_tnt[agent->region]++;
+        macro_pool_add(loose_tnt, agent->region, 1);
         (*current_staged_tnt)++;
         stats->current_staged_tnt = *current_staged_tnt;
         return true;
@@ -8174,7 +8347,7 @@ static bool hybrid_simulate_carrier(Sim *sim, HybridStats *stats, uint64_t id, d
 static bool hybrid_simulate_tnt_carrier(Sim *sim, const MacroBiomeGraph *macro, HybridTntStats *stats,
                                         uint64_t id, double start_year, int start_node,
                                         uint64_t resource_id, bool replay_resource_tracked,
-                                        bool from_mansion, uint32_t *loose_tnt,
+                                        bool from_mansion, MacroNodePool *loose_tnt,
                                         uint32_t *current_staged_tnt,
                                         HybridAgent *out_success, LocalGrid *staging)
 {
@@ -8237,8 +8410,8 @@ static bool hybrid_simulate_tnt_carrier(Sim *sim, const MacroBiomeGraph *macro, 
                 }
             }
             stats->useless_placements++;
-            loose_tnt[agent.region]++;
-            uint64_t loose_total = macro_loose_tnt_total(loose_tnt);
+            macro_pool_add(loose_tnt, agent.region, 1);
+            uint64_t loose_total = macro_pool_total(loose_tnt);
             if (loose_total > stats->loose_tnt_peak) {
                 stats->loose_tnt_peak = loose_total;
             }
@@ -8264,8 +8437,8 @@ static bool hybrid_simulate_tnt_carrier(Sim *sim, const MacroBiomeGraph *macro, 
     }
 
     if (agent.carried != VB_AIR) {
-        loose_tnt[agent.region]++;
-        uint64_t loose_total = macro_loose_tnt_total(loose_tnt);
+        macro_pool_add(loose_tnt, agent.region, 1);
+        uint64_t loose_total = macro_pool_total(loose_tnt);
         if (loose_total > stats->loose_tnt_peak) {
             stats->loose_tnt_peak = loose_total;
         }
@@ -8288,8 +8461,8 @@ static bool hybrid_simulate_stronghold_pumpkin_carrier(Sim *sim, const MacroBiom
                                                        uint64_t resource_id, bool replay_resource_tracked,
                                                        bool from_outpost, bool pickup_has_coords,
                                                        int pickup_x, int pickup_y, int pickup_z,
-                                                       uint32_t *loose_pumpkins,
-                                                       uint32_t *regional_golems,
+                                                       MacroNodePool *loose_pumpkins,
+                                                       MacroNodePool *regional_golems,
                                                        uint32_t *current_stronghold_golems,
                                                        double *out_end_year)
 {
@@ -8361,7 +8534,7 @@ static bool hybrid_simulate_stronghold_pumpkin_carrier(Sim *sim, const MacroBiom
                 long double golem_chance = rng_help_bias_chance(&sim->cfg, 0.10L);
                 if (rng_unit(&sim->rng) < golem_chance) {
                     stats->snowy_biome_golems_created++;
-                    regional_golems[agent.region]++;
+                    macro_pool_add(regional_golems, agent.region, 1);
                     ReplayGolemPumpkin provenance;
                     int gx = macro->nodes[agent.region].x;
                     int gz = macro->nodes[agent.region].z;
@@ -8382,7 +8555,7 @@ static bool hybrid_simulate_stronghold_pumpkin_carrier(Sim *sim, const MacroBiom
                     provenance.golem_z = gz;
                     provenance.golem_created_year = agent.current_year;
                     replay_store_regional_golem_pumpkin(sim, agent.region, 0, &provenance);
-                    stats->regional_golems_alive = macro_loose_tnt_total(regional_golems);
+                    stats->regional_golems_alive = macro_pool_total(regional_golems);
                     export_first_snow_golem_if_needed(sim, stats, macro, &agent, false);
                     ledger_add_carrier_outcome(sim, macro, &agent, "carved_pumpkin",
                                                "created_regional_snow_golem",
@@ -8397,8 +8570,8 @@ static bool hybrid_simulate_stronghold_pumpkin_carrier(Sim *sim, const MacroBiom
                 }
             }
             stats->pumpkin_useless_placements++;
-            loose_pumpkins[agent.region]++;
-            uint64_t loose_total = macro_loose_tnt_total(loose_pumpkins);
+            macro_pool_add(loose_pumpkins, agent.region, 1);
+            uint64_t loose_total = macro_pool_total(loose_pumpkins);
             if (loose_total > stats->loose_pumpkin_peak) {
                 stats->loose_pumpkin_peak = loose_total;
             }
@@ -8426,8 +8599,8 @@ static bool hybrid_simulate_stronghold_pumpkin_carrier(Sim *sim, const MacroBiom
     }
 
     if (agent.carried != VB_AIR) {
-        loose_pumpkins[agent.region]++;
-        uint64_t loose_total = macro_loose_tnt_total(loose_pumpkins);
+        macro_pool_add(loose_pumpkins, agent.region, 1);
+        uint64_t loose_total = macro_pool_total(loose_pumpkins);
         if (loose_total > stats->loose_pumpkin_peak) {
             stats->loose_pumpkin_peak = loose_total;
         }
@@ -8449,7 +8622,7 @@ static bool hybrid_simulate_tnt_portal_carrier(Sim *sim, const MacroBiomeGraph *
                                                HybridTntStats *stats, uint64_t id,
                                                double start_year, int start_node,
                                                uint64_t resource_id, bool replay_resource_tracked,
-                                               uint32_t *loose_tnt,
+                                               MacroNodePool *loose_tnt,
                                                uint32_t *current_staged_tnt,
                                                double *out_end_year)
 {
@@ -8491,8 +8664,8 @@ static bool hybrid_simulate_tnt_portal_carrier(Sim *sim, const MacroBiomeGraph *
                 stats->current_staged_tnt = *current_staged_tnt;
                 stats->tnt_staged++;
             }
-            loose_tnt[agent.region]++;
-            uint64_t loose_total = macro_loose_tnt_total(loose_tnt);
+            macro_pool_add(loose_tnt, agent.region, 1);
+            uint64_t loose_total = macro_pool_total(loose_tnt);
             if (loose_total > stats->loose_tnt_peak) {
                 stats->loose_tnt_peak = loose_total;
             }
@@ -8518,8 +8691,8 @@ static bool hybrid_simulate_tnt_portal_carrier(Sim *sim, const MacroBiomeGraph *
     }
 
     if (agent.carried != VB_AIR) {
-        loose_tnt[agent.region]++;
-        uint64_t loose_total = macro_loose_tnt_total(loose_tnt);
+        macro_pool_add(loose_tnt, agent.region, 1);
+        uint64_t loose_total = macro_pool_total(loose_tnt);
         if (loose_total > stats->loose_tnt_peak) {
             stats->loose_tnt_peak = loose_total;
         }
@@ -8618,13 +8791,13 @@ static bool hybrid_try_create_stronghold_golem_from_pumpkin_pool(Sim *sim,
                                                                  HybridTntStats *stats,
                                                                  MansionSourceSet *outpost_sources,
                                                                  FarFieldResources *far_resources,
-                                                                 uint32_t *loose_pumpkins,
-                                                                 uint32_t *regional_golems,
+                                                                 MacroNodePool *loose_pumpkins,
+                                                                 MacroNodePool *regional_golems,
                                                                  uint64_t *carrier_id,
                                                                  double *years,
                                                                  uint32_t *current_stronghold_golems)
 {
-    uint64_t loose_pumpkin_total = macro_loose_tnt_total(loose_pumpkins);
+    uint64_t loose_pumpkin_total = macro_pool_total(loose_pumpkins);
     uint64_t far_pumpkins = far_resources ? far_resources->pumpkins_remaining : 0;
     if (loose_pumpkin_total == 0 && outpost_sources->remaining_tnt <= 0 && far_pumpkins == 0) {
         return false;
@@ -8641,15 +8814,16 @@ static bool hybrid_try_create_stronghold_golem_from_pumpkin_pool(Sim *sim,
     int pickup_z = 0;
     if (loose_pumpkin_total > 0 &&
         (outpost_sources->remaining_tnt <= 0 || rng_unit(&sim->rng) < 0.92L)) {
-        start_node = macro_pick_loose_tnt_node(sim, loose_pumpkins);
-        if (start_node < 0 || loose_pumpkins[start_node] == 0) {
+        start_node = macro_pool_pick(sim, loose_pumpkins);
+        uint32_t node_pumpkins = macro_pool_get(loose_pumpkins, start_node);
+        if (start_node < 0 || node_pumpkins == 0) {
             return false;
         }
-        pickup_pool_count = loose_pumpkins[start_node];
+        pickup_pool_count = node_pumpkins;
         *years += hybrid_wait_for_pumpkin_pickup_calibrated(sim, macro, stats,
                                                             PICKUP_CAL_LOOSE_PUMPKIN, start_node,
-                                                            loose_pumpkins[start_node], 1);
-        loose_pumpkins[start_node]--;
+                                                            node_pumpkins, 1);
+        macro_pool_sub(loose_pumpkins, start_node, 1);
         stats->loose_pumpkin_repicks++;
         *years += (double)sample_exp(&sim->rng, ((double)loose_pumpkin_total + 1.0) / 42.0);
     } else if (outpost_sources->remaining_tnt > 0 &&
@@ -8919,10 +9093,8 @@ static int run_hybrid_tnt_mode(Sim *sim)
 
     LocalGrid staging = grid_create(21, 8, 21, "MCMacro Hybrid Stronghold TNT Staging", "minecraft:dripstone_caves");
     build_stronghold_staging_grid(&staging);
-    uint32_t loose_tnt[MACRO_BIOME_COUNT];
-    memset(loose_tnt, 0, sizeof(loose_tnt));
-    uint32_t regional_golems[MACRO_BIOME_COUNT];
-    memset(regional_golems, 0, sizeof(regional_golems));
+    MacroNodePool *loose_tnt = macro_pool_create();
+    MacroNodePool *regional_golems = macro_pool_create();
     uint32_t current_staged_tnt = 0;
     uint32_t current_stronghold_golems = 0;
     HybridRouteStats route_probe;
@@ -8948,7 +9120,7 @@ static int run_hybrid_tnt_mode(Sim *sim)
                                         &current_staged_tnt, &current_stronghold_golems);
         stronghold_maybe_creeper_or_tnt_blast(sim, &macro, &tstats, &route_probe, loose_tnt, &current_staged_tnt,
                                               &current_stronghold_golems, year);
-        uint64_t loose_total = macro_loose_tnt_total(loose_tnt);
+        uint64_t loose_total = macro_pool_total(loose_tnt);
         if (loose_total == 0 && mansion_sources.remaining_tnt <= 0) {
             break;
         }
@@ -8966,13 +9138,14 @@ static int run_hybrid_tnt_mode(Sim *sim)
         int pickup_y = 64;
         int pickup_z = 0;
         if (use_loose) {
-            start_node = macro_pick_loose_tnt_node(sim, loose_tnt);
-            pickup_pool_count = loose_tnt[start_node];
+            start_node = macro_pool_pick(sim, loose_tnt);
+            uint32_t node_tnt = macro_pool_get(loose_tnt, start_node);
+            pickup_pool_count = node_tnt;
             year += hybrid_wait_for_tnt_pickup_calibrated(sim, &macro, &tstats,
                                                           PICKUP_CAL_LOOSE_TNT, start_node,
-                                                          loose_tnt[start_node], 1);
-            if (start_node == macro.stronghold_node && current_staged_tnt > 0) {
-                long double staged_share = (long double)current_staged_tnt / (long double)loose_tnt[start_node];
+                                                          node_tnt, 1);
+            if (start_node == macro.stronghold_node && current_staged_tnt > 0 && node_tnt > 0) {
+                long double staged_share = (long double)current_staged_tnt / (long double)node_tnt;
                 if (rng_unit(&sim->rng) < staged_share) {
                     current_staged_tnt--;
                     tstats.current_staged_tnt = current_staged_tnt;
@@ -8982,7 +9155,7 @@ static int run_hybrid_tnt_mode(Sim *sim)
                     forced_story_tracked = forced_resource_id != 0;
                 }
             }
-            loose_tnt[start_node]--;
+            macro_pool_sub(loose_tnt, start_node, 1);
             tstats.loose_tnt_repicks++;
             year += (double)sample_exp(&sim->rng, ((double)loose_total + 1.0) / 50.0);
         } else {
@@ -9135,6 +9308,10 @@ static int run_hybrid_tnt_mode(Sim *sim)
             print_hybrid_path_node(&macro, tstats.last_success.path[i]);
         }
         printf("\n");
+        macro_pool_free(loose_tnt);
+        macro_pool_free(regional_golems);
+        grid_free(&staging);
+        macro_free_graph(&macro);
         return 0;
     }
 
@@ -9143,6 +9320,10 @@ static int run_hybrid_tnt_mode(Sim *sim)
     } else {
         printf("\nnot enough TNT staged before carrier cap; increase --hybrid-carriers or inspect rates.\n");
     }
+    macro_pool_free(loose_tnt);
+    macro_pool_free(regional_golems);
+    grid_free(&staging);
+    macro_free_graph(&macro);
     return 1;
 }
 
@@ -9161,12 +9342,9 @@ static int run_hybrid_chain_mode(Sim *sim)
     macro_generate_graph(&macro, &sim->cfg, sim->cfg.seed ^ UINT64_C(0x71d7b33f4a2c90e1));
     LocalGrid staging = grid_create(21, 8, 21, "MCMacro Chain Stronghold TNT Staging", "minecraft:dripstone_caves");
     build_stronghold_staging_grid(&staging);
-    uint32_t loose_tnt[MACRO_BIOME_COUNT];
-    memset(loose_tnt, 0, sizeof(loose_tnt));
-    uint32_t loose_pumpkins[MACRO_BIOME_COUNT];
-    memset(loose_pumpkins, 0, sizeof(loose_pumpkins));
-    uint32_t regional_golems[MACRO_BIOME_COUNT];
-    memset(regional_golems, 0, sizeof(regional_golems));
+    MacroNodePool *loose_tnt = macro_pool_create();
+    MacroNodePool *loose_pumpkins = macro_pool_create();
+    MacroNodePool *regional_golems = macro_pool_create();
     uint32_t current_staged_tnt = 0;
     uint32_t current_stronghold_golems = 0;
     HybridRouteStats route;
@@ -9207,8 +9385,8 @@ static int run_hybrid_chain_mode(Sim *sim)
         if (route.route_segments_opened >= 3) {
             break;
         }
-        uint64_t loose_total = macro_loose_tnt_total(loose_tnt);
-        uint64_t loose_pumpkin_total = macro_loose_tnt_total(loose_pumpkins);
+        uint64_t loose_total = macro_pool_total(loose_tnt);
+        uint64_t loose_pumpkin_total = macro_pool_total(loose_pumpkins);
         bool pumpkins_available = loose_pumpkin_total > 0 || outpost_sources.remaining_tnt > 0 || far_resources.pumpkins_remaining > 0;
         bool tnt_available = loose_total > 0 || mansion_sources.remaining_tnt > 0 || far_resources.mansion_tnt_remaining > 0;
         if (!pumpkins_available && !tnt_available && current_stronghold_golems == 0) {
@@ -9247,13 +9425,14 @@ static int run_hybrid_chain_mode(Sim *sim)
         int pickup_y = 64;
         int pickup_z = 0;
         if (use_loose) {
-            start_node = macro_pick_loose_tnt_node(sim, loose_tnt);
-            pickup_pool_count = loose_tnt[start_node];
+            start_node = macro_pool_pick(sim, loose_tnt);
+            uint32_t node_tnt = macro_pool_get(loose_tnt, start_node);
+            pickup_pool_count = node_tnt;
             years += hybrid_wait_for_tnt_pickup_calibrated(sim, &macro, &tnt,
                                                            PICKUP_CAL_LOOSE_TNT, start_node,
-                                                           loose_tnt[start_node], 1);
-            if (start_node == macro.stronghold_node && current_staged_tnt > 0) {
-                long double staged_share = (long double)current_staged_tnt / (long double)loose_tnt[start_node];
+                                                           node_tnt, 1);
+            if (start_node == macro.stronghold_node && current_staged_tnt > 0 && node_tnt > 0) {
+                long double staged_share = (long double)current_staged_tnt / (long double)node_tnt;
                 if (rng_unit(&sim->rng) < staged_share) {
                     current_staged_tnt--;
                     tnt.current_staged_tnt = current_staged_tnt;
@@ -9263,7 +9442,7 @@ static int run_hybrid_chain_mode(Sim *sim)
                     forced_story_tracked = forced_resource_id != 0;
                 }
             }
-            loose_tnt[start_node]--;
+            macro_pool_sub(loose_tnt, start_node, 1);
             tnt.loose_tnt_repicks++;
             years += (double)sample_exp(&sim->rng, ((double)loose_total + 1.0) / 50.0);
         } else if (mansion_sources.remaining_tnt > 0 &&
@@ -10042,7 +10221,7 @@ static int run_hybrid_chain_mode(Sim *sim)
 
             if (end_tnt_staged <= 0 && tnt_in_end <= 0) {
                 double tnt_attempt_start_year = years;
-                uint64_t loose_total = macro_loose_tnt_total(loose_tnt);
+                uint64_t loose_total = macro_pool_total(loose_tnt);
                 if (loose_total == 0 && current_staged_tnt == 0 && far_resources.mansion_tnt_remaining == 0) {
                     break;
                 }
@@ -10070,33 +10249,34 @@ static int run_hybrid_chain_mode(Sim *sim)
                     far_resources.mansion_tnt_remaining--;
                     tnt.far_mansion_tnt_pickups++;
                     from_far_tnt = true;
-                } else if (current_staged_tnt > 0 && loose_tnt[macro.stronghold_node] > 0 &&
+                } else if (current_staged_tnt > 0 && macro_pool_get(loose_tnt, macro.stronghold_node) > 0 &&
                     rng_unit(&sim->rng) < 0.65L) {
                     start_node = macro.stronghold_node;
                     pickup_source = "staged_stronghold_tnt_repickup";
-                    pickup_pool_count = loose_tnt[start_node];
+                    pickup_pool_count = macro_pool_get(loose_tnt, start_node);
                     current_staged_tnt--;
                     tnt.current_staged_tnt = current_staged_tnt;
                     tnt.staged_tnt_repicked++;
                     forced_resource_id = ledger_take_staged_tnt_resource(sim);
                     forced_story_tracked = forced_resource_id != 0;
                 } else {
-                    start_node = macro_pick_loose_tnt_node(sim, loose_tnt);
+                    start_node = macro_pool_pick(sim, loose_tnt);
                     if (start_node >= 0) {
-                        pickup_pool_count = loose_tnt[start_node];
+                        pickup_pool_count = macro_pool_get(loose_tnt, start_node);
                     }
                 }
                 if (start_node < 0) {
                     break;
                 }
                 if (!from_far_tnt) {
-                    if (loose_tnt[start_node] == 0) {
+                    uint32_t node_tnt = macro_pool_get(loose_tnt, start_node);
+                    if (node_tnt == 0) {
                         break;
                     }
                     years += hybrid_wait_for_tnt_pickup_calibrated(sim, &macro, &tnt,
                                                                    PICKUP_CAL_LOOSE_TNT, start_node,
-                                                                   loose_tnt[start_node], 1);
-                    loose_tnt[start_node]--;
+                                                                   node_tnt, 1);
+                    macro_pool_sub(loose_tnt, start_node, 1);
                     tnt.loose_tnt_repicks++;
                 }
                 tnt.tnt_pickups++;
@@ -10319,7 +10499,7 @@ static int run_hybrid_chain_mode(Sim *sim)
         }
         if (tnt_in_end <= 0) {
             bool keep_searching = sim->cfg.runtime_seconds > 0.0;
-            uint64_t loose_total = macro_loose_tnt_total(loose_tnt);
+            uint64_t loose_total = macro_pool_total(loose_tnt);
             if (!keep_searching || (loose_total == 0 && current_staged_tnt == 0)) {
                 break;
             }
@@ -10329,26 +10509,26 @@ static int run_hybrid_chain_mode(Sim *sim)
             uint64_t pickup_pool_count = 1;
             uint64_t forced_resource_id = 0;
             bool forced_story_tracked = false;
-            if (current_staged_tnt > 0 && loose_tnt[macro.stronghold_node] > 0 &&
+            if (current_staged_tnt > 0 && macro_pool_get(loose_tnt, macro.stronghold_node) > 0 &&
                 rng_unit(&sim->rng) < 0.65L) {
                 start_node = macro.stronghold_node;
                 pickup_source = "staged_stronghold_tnt_repickup";
-                pickup_pool_count = loose_tnt[start_node];
+                pickup_pool_count = macro_pool_get(loose_tnt, start_node);
                 current_staged_tnt--;
                 tnt.current_staged_tnt = current_staged_tnt;
                 tnt.staged_tnt_repicked++;
                 forced_resource_id = ledger_take_staged_tnt_resource(sim);
                 forced_story_tracked = forced_resource_id != 0;
             } else {
-                start_node = macro_pick_loose_tnt_node(sim, loose_tnt);
+                start_node = macro_pool_pick(sim, loose_tnt);
                 if (start_node >= 0) {
-                    pickup_pool_count = loose_tnt[start_node];
+                    pickup_pool_count = macro_pool_get(loose_tnt, start_node);
                 }
             }
-            if (start_node < 0 || loose_tnt[start_node] == 0) {
+            if (start_node < 0 || macro_pool_get(loose_tnt, start_node) == 0) {
                 break;
             }
-            loose_tnt[start_node]--;
+            macro_pool_sub(loose_tnt, start_node, 1);
             tnt.loose_tnt_repicks++;
             tnt.tnt_pickups++;
             bool capture_pickup = ledger_should_capture_ordinal(tnt.tnt_pickups);
@@ -10448,7 +10628,7 @@ static int run_hybrid_chain_mode(Sim *sim)
         ledger_add_counter_keyframe(sim, "dragon_dead", years, &tnt, &route, crystals, dragon_health);
     }
 
-    uint64_t loose_pumpkins_left = macro_loose_tnt_total(loose_pumpkins);
+    uint64_t loose_pumpkins_left = macro_pool_total(loose_pumpkins);
     int64_t end_golem_accounting_delta = (int64_t)end_snow_golems_transferred -
         (int64_t)(end_snow_golems + crystal_golems_consumed + dragon_golems_consumed);
     int64_t end_skeleton_accounting_delta = (int64_t)end_skeletons_transferred -
@@ -10666,6 +10846,11 @@ static int run_hybrid_chain_mode(Sim *sim)
     }
     int rc = dragon_health <= 0 ? 0 : 1;
     free(end_golem_pumpkins);
+    macro_pool_free(loose_tnt);
+    macro_pool_free(loose_pumpkins);
+    macro_pool_free(regional_golems);
+    grid_free(&staging);
+    macro_free_graph(&macro);
     if (sim->cfg.export_world) {
         int export_rc = run_vanilla_world_export(&sim->cfg, sim->cfg.seed, sim->cfg.rng_seed, true);
         if (export_rc != 0) {
@@ -10888,6 +11073,13 @@ static int run_vanilla_world_export(const SimConfig *cfg, uint64_t seed,
 
     char script_path[MAX_PATH];
     snprintf(script_path, sizeof(script_path), "%sexport_vanilla_world.cmd", module_path);
+    if (GetFileAttributesA(script_path) == INVALID_FILE_ATTRIBUTES) {
+        char alt_path[MAX_PATH];
+        snprintf(alt_path, sizeof(alt_path), "%s..\\Scripts\\export_vanilla_world.cmd", module_path);
+        if (GetFileAttributesA(alt_path) != INVALID_FILE_ATTRIBUTES) {
+            snprintf(script_path, sizeof(script_path), "%s", alt_path);
+        }
+    }
 
     char cmd[4096];
     if (cfg->seed_manifest_path && cfg->seed_manifest_path[0]) {

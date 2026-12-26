@@ -7,6 +7,7 @@ param(
     [int]$Threads = 1,
     [Int64]$Progress = 1,
     [string]$MinJavaVersion = "1.21",
+    [string]$McpRebornDir = "",
     [switch]$AllJavaVersions,
     [switch]$IncludeUnknownJavaVersion,
     [switch]$SkipImport,
@@ -15,16 +16,26 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$repo = Split-Path -Parent $root
-$mcp = Join-Path $repo "MCP-Reborn-1.21"
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$parentDir = Split-Path -Parent $scriptDir
+$root = if (Test-Path (Join-Path $parentDir "Native")) { $parentDir } else { $scriptDir }
+$workspaceDir = Split-Path -Parent $root
+if (-not [string]::IsNullOrWhiteSpace($McpRebornDir)) {
+    $mcp = $McpRebornDir
+} elseif (-not [string]::IsNullOrWhiteSpace($env:MCMACRO_MCP_REBORN_DIR)) {
+    $mcp = $env:MCMACRO_MCP_REBORN_DIR
+} elseif (Test-Path (Join-Path $workspaceDir "MCP-Reborn-1.21\gradlew.bat")) {
+    $mcp = Join-Path $workspaceDir "MCP-Reborn-1.21"
+} else {
+    $mcp = Join-Path $root "MCP-Reborn-1.21"
+}
 $candidatePath = if ([System.IO.Path]::IsPathRooted($Candidates)) { $Candidates } else { Join-Path $root $Candidates }
 $outPath = if ([System.IO.Path]::IsPathRooted($Out)) { $Out } else { Join-Path $root $Out }
 
 if (-not $SkipImport) {
     $importArgs = @(
         "-ExecutionPolicy", "Bypass",
-        "-File", (Join-Path $root "import_seed_finder_12_eye.ps1"),
+        "-File", (Join-Path $scriptDir "import_seed_finder_12_eye.ps1"),
         "-Out", $candidatePath,
         "-MinJavaVersion", $MinJavaVersion
     )

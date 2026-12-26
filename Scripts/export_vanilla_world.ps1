@@ -7,14 +7,25 @@ param(
     [int]$SearchRadiusChunks = 2048,
     [string]$SeedManifest = "",
     [string]$ReplayJsonl = "",
+    [string]$McpRebornDir = "",
     [switch]$NoWorld
 )
 
 $ErrorActionPreference = "Stop"
 
-$mcmacroDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$repoDir = Split-Path -Parent $mcmacroDir
-$rebornDir = Join-Path $repoDir "MCP-Reborn-1.21"
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$parentDir = Split-Path -Parent $scriptDir
+$mcmacroDir = if (Test-Path (Join-Path $parentDir "Native")) { $parentDir } else { $scriptDir }
+$workspaceDir = Split-Path -Parent $mcmacroDir
+if (-not [string]::IsNullOrWhiteSpace($McpRebornDir)) {
+    $rebornDir = $McpRebornDir
+} elseif (-not [string]::IsNullOrWhiteSpace($env:MCMACRO_MCP_REBORN_DIR)) {
+    $rebornDir = $env:MCMACRO_MCP_REBORN_DIR
+} elseif (Test-Path (Join-Path $workspaceDir "MCP-Reborn-1.21\gradlew.bat")) {
+    $rebornDir = Join-Path $workspaceDir "MCP-Reborn-1.21"
+} else {
+    $rebornDir = Join-Path $mcmacroDir "MCP-Reborn-1.21"
+}
 
 if ([string]::IsNullOrWhiteSpace($Name)) {
     $safeSeed = $Seed -replace '[^0-9A-Za-z_-]', '_'
